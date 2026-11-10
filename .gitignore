@@ -1,1 +1,16 @@
 .env*
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+venv/
+.venv/
+env/
+.env
+.venv
+
+# uv
+.venv/
