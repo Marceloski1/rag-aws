@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: RAG hibrido - IA en Cloudflare, resto en AWS (arquitectura por providers)
+
+Parameters:
+  Project:
+    Type: String
+    Default: rag
+  CloudflareSecretName:
+    Type: String
+    Default: rag/cloudflare
+  AppSecretName:
+    Type: String
+    Default: rag/app
+    Description: Secreto con {"api_key": "..."}. Vacio = sin API key.
+  EmbeddingProvider:
+    Type: String
+    Default: cloudflare
+    AllowedValues: [cloudflare, bedrock]
+  LlmProvider:
+    Type: String
+    Default: cloudflare
+    AllowedValues: [cloudflare, bedrock]
+  VectorProvider:
+    Type: String
+    Default: vectorize
+    AllowedValues: [vectorize, s3vectors]
+  AllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: Origen CORS permitido (usa tu dominio en produccion)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 512
+    CodeUri: src/
+    Environment:
+      Variables:
+        DOCS_BUCKET: !Sub "${Project}-docs-${AWS::AccountId}"
+        SECRETS_PROVIDER: aws_secrets_manager
+        OBJECT_PROVIDER: s3
+        EMBEDDING_PROVIDER: !Ref EmbeddingProvider
+        LLM_PROVIDER: !Ref LlmProvider
+        VECTOR_PROVIDER: !Ref VectorProvider
+        CLOUDFLARE_SECRET_NAME: !Ref CloudflareSecretName
+        APP_SECRET_NAME: !Ref AppSecretName
+        INDEX_PREFIX: docs
+        LOG_LEVEL: INFO
+
+Resources:
+  DocsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${Project}-docs-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Project}-ingest"
+      Handler: rag.handlers.ingest.handler
+      Timeout: 900
+      MemorySize: 1024
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/*"
+            - Effect: Allow
+              Action: [s3:ListBucket]
+              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}"
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
+      Events:
+        Created:
+          Type: S3
+          Properties:
+            Bucket: !Ref DocsBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: docs/
+        Removed:
+          Type: S3
+          Properties:
+            Bucket: !Ref DocsBucket
+            Events: s3:ObjectRemoved:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: docs/
+
+  ReindexFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Project}-reindex"
+      Handler: rag.handlers.reindex.handler
+      Timeout: 900
+      MemorySize: 1024
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/chunks/*"
+            - Effect: Allow
+              Action: [s3:ListBucket]
+              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}"
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
+
+  QueryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Project}-query"
+      Handler: rag.handlers.query.handler
+      Timeout: 60
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource:
+                - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
+                - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppSecretName}*"
+      Events:
+        Query:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /query
+            Method: POST
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedOrigin]
+        AllowHeaders: [content-type, x-api-key]
+        AllowMethods: [POST, OPTIONS]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/query"
+  DocsBucketName:
+    Value: !Ref DocsBucket
