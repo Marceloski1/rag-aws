@@ -1,55 +1,76 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: RAG hibrido - IA en Cloudflare, resto en AWS (arquitectura por providers)
+Description: RAG hibrido - IA en Cloudflare o Bedrock, vectores en pgvector (RDS)
 
 Parameters:
   Project:
     Type: String
     Default: rag
-  CloudflareSecretName:
+
+  RagSecretName:
     Type: String
-    Default: rag/cloudflare
-  AppSecretName:
-    Type: String
-    Default: rag/app
-    Description: Secreto con {"api_key": "..."}. Vacio = sin API key.
+    Default: rag/config
+    Description: Secreto unificado con todas las credenciales del sistema
+
   EmbeddingProvider:
     Type: String
     Default: cloudflare
     AllowedValues: [cloudflare, bedrock]
+
   LlmProvider:
     Type: String
     Default: cloudflare
     AllowedValues: [cloudflare, bedrock]
-  VectorProvider:
-    Type: String
-    Default: vectorize
-    AllowedValues: [vectorize, s3vectors]
+
   AllowedOrigin:
     Type: String
     Default: "*"
-    Description: Origen CORS permitido (usa tu dominio en produccion)
+    Description: Origen CORS permitido (pon tu dominio en produccion)
+
+  PgHost:
+    Type: String
+    Description: Endpoint de RDS PostgreSQL
+
+  PgPort:
+    Type: String
+    Default: "5432"
+
+  PgDatabase:
+    Type: String
+    Default: rag
+
+  PgUser:
+    Type: String
+    Default: raguser
 
 Globals:
   Function:
     Runtime: python3.12
     Architectures: [arm64]
     MemorySize: 512
+    Timeout: 30
     CodeUri: src/
     Environment:
       Variables:
-        DOCS_BUCKET: !Sub "${Project}-docs-${AWS::AccountId}"
+        APP_ENV: production
         SECRETS_PROVIDER: aws_secrets_manager
         OBJECT_PROVIDER: s3
+        VECTOR_PROVIDER: pgvector
         EMBEDDING_PROVIDER: !Ref EmbeddingProvider
         LLM_PROVIDER: !Ref LlmProvider
-        VECTOR_PROVIDER: !Ref VectorProvider
-        CLOUDFLARE_SECRET_NAME: !Ref CloudflareSecretName
-        APP_SECRET_NAME: !Ref AppSecretName
+        DOCS_BUCKET: !Sub "${Project}-docs-${AWS::AccountId}"
+        RAG_SECRET_NAME: !Ref RagSecretName
         INDEX_PREFIX: docs
         LOG_LEVEL: INFO
+        PG_HOST: !Ref PgHost
+        PG_PORT: !Ref PgPort
+        PG_DATABASE: !Ref PgDatabase
+        PG_USER: !Ref PgUser
+        PG_SSLMODE: require
 
 Resources:
+
+  # ─── S3: Almacenamiento de documentos ───────────────────────────────────────
   DocsBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -64,6 +85,24 @@ Resources:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
 
+  # ─── Política IAM base para acceso a secreto y S3 ───────────────────────────
+  BasePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [secretsmanager:GetSecretValue]
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${RagSecretName}*"
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/*"
+          - Effect: Allow
+            Action: [s3:ListBucket]
+            Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}"
+
+  # ─── Lambda: Ingesta (disparada por eventos S3) ──────────────────────────────
   IngestFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -72,16 +111,7 @@ Resources:
       Timeout: 900
       MemorySize: 1024
       Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
-              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/*"
-            - Effect: Allow
-              Action: [s3:ListBucket]
-              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}"
-            - Effect: Allow
-              Action: [secretsmanager:GetSecretValue]
-              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
+        - !Ref BasePolicy
       Events:
         Created:
           Type: S3
@@ -104,6 +134,7 @@ Resources:
                   - Name: prefix
                     Value: docs/
 
+  # ─── Lambda: Reindexado manual ───────────────────────────────────────────────
   ReindexFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -112,51 +143,55 @@ Resources:
       Timeout: 900
       MemorySize: 1024
       Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [s3:GetObject]
-              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/chunks/*"
-            - Effect: Allow
-              Action: [s3:ListBucket]
-              Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}"
-            - Effect: Allow
-              Action: [secretsmanager:GetSecretValue]
-              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
+        - !Ref BasePolicy
 
-  QueryFunction:
+  # ─── Lambda: API (consulta + ingesta upload) via API Gateway ─────────────────
+  ApiFunction:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "${Project}-query"
-      Handler: rag.handlers.query.handler
+      FunctionName: !Sub "${Project}-api"
+      Handler: rag.api.lambda_handler.handler
       Timeout: 60
+      MemorySize: 1024
       Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [secretsmanager:GetSecretValue]
-              Resource:
-                - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${CloudflareSecretName}*"
-                - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppSecretName}*"
+        - !Ref BasePolicy
       Events:
-        Query:
+        AnyRoute:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
-            Path: /query
-            Method: POST
+            Path: /{proxy+}
+            Method: ANY
+        Root:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /
+            Method: ANY
 
+  # ─── API Gateway HTTP ────────────────────────────────────────────────────────
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       CorsConfiguration:
-        AllowOrigins: [!Ref AllowedOrigin]
-        AllowHeaders: [content-type, x-api-key]
-        AllowMethods: [POST, OPTIONS]
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - content-type
+          - x-api-key
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
       DefaultRouteSettings:
-        ThrottlingBurstLimit: 10
-        ThrottlingRateLimit: 5
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
 
 Outputs:
   ApiUrl:
-    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/query"
+    Description: URL base de la API en produccion
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+
   DocsBucketName:
+    Description: Bucket S3 para subir documentos
     Value: !Ref DocsBucket
