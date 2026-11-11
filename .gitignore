@@ -1,6 +1,11 @@
 .env*
+!.env*.example
+!.env.development
 
-# Python
+# Local storage
+.local-store/
+.pytest_cache/
+
 __pycache__/
 *.py[cod]
 *.pyo

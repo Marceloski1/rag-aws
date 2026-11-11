@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Mapping
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -12,6 +13,28 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+def _load_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                val = val[1:-1]
+            values[key] = val
+    return values
+
+
 def _bool(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -20,6 +43,9 @@ def _bool(value: str | None, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Settings:
+    # Entorno
+    app_env: str = "development"
+
     # Selección de providers
     secrets_provider: str = "aws_secrets_manager"
     object_provider: str = "s3"
@@ -52,8 +78,21 @@ class Settings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
-        e = dict(os.environ if env is None else env)
+        if env is not None:
+            e = dict(env)
+        else:
+            app_env = os.environ.get("APP_ENV", "development").lower()
+            env_path = Path(f".env.{app_env}")
+            if env_path.is_file():
+                file_vars = _load_env_file(env_path)
+            elif Path(".env.development").is_file():
+                file_vars = _load_env_file(Path(".env.development"))
+            else:
+                file_vars = {}
+            e = {**file_vars, **os.environ}
+
         return cls(
+            app_env=e.get("APP_ENV", "development"),
             secrets_provider=e.get("SECRETS_PROVIDER", "aws_secrets_manager"),
             object_provider=e.get("OBJECT_PROVIDER", "s3"),
             embedding_provider=e.get("EMBEDDING_PROVIDER", "cloudflare"),

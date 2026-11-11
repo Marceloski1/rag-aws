@@ -19,14 +19,17 @@ BUILTIN: dict[str, dict[str, str]] = {
     "embedding": {
         "cloudflare": "rag.providers.cloudflare.embeddings:CloudflareEmbeddings",
         "bedrock": "rag.providers.aws.bedrock_embeddings:BedrockEmbeddings",
+        "openai_compat": "rag.providers.openai_compat:OpenAICompatEmbeddings",
     },
     "llm": {
         "cloudflare": "rag.providers.cloudflare.llm:CloudflareLLM",
         "bedrock": "rag.providers.aws.bedrock_llm:BedrockLLM",
+        "openai_compat": "rag.providers.openai_compat:OpenAICompatLLM",
     },
     "vector": {
         "vectorize": "rag.providers.cloudflare.vectorize:VectorizeStore",
         "s3vectors": "rag.providers.aws.s3_vectors:S3VectorsStore",
+        "pgvector": "rag.providers.postgres_vector:PgVectorStore",
     },
 }
 
