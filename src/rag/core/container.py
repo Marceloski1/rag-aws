@@ -43,7 +43,18 @@ def build_container(settings: Settings | None = None) -> Container:
     return Container(settings, secrets, objects, embeddings, llm, vectors, index_name)
 
 
+_OVERRIDE_CONTAINER: Container | None = None
+
+
+def set_container(container: Container | None) -> None:
+    global _OVERRIDE_CONTAINER
+    _OVERRIDE_CONTAINER = container
+    get_container.cache_clear()
+
+
 @lru_cache(maxsize=1)
 def get_container() -> Container:
-    """Singleton por contenedor de Lambda (se reutiliza en invocaciones 'warm')."""
+    """Singleton por proceso/Lambda (se reutiliza en invocaciones 'warm')."""
+    if _OVERRIDE_CONTAINER is not None:
+        return _OVERRIDE_CONTAINER
     return build_container()

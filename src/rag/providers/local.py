@@ -52,5 +52,9 @@ class LocalObjectStore(ObjectStore):
         return self._p(key).exists()
 
     def list_keys(self, prefix: str, start_after: str = "", limit: int = 1000) -> list[str]:
-        keys = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
+        keys = sorted(
+            str(p.relative_to(self.root)).replace("\\", "/")
+            for p in self.root.rglob("*")
+            if p.is_file()
+        )
         return [k for k in keys if k.startswith(prefix) and k > start_after][:limit]

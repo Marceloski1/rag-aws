@@ -4,14 +4,21 @@ version = "0.1.0"
 description = "RAG híbrido: IA en Cloudflare, todo lo demás en AWS, con arquitectura de providers"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.162.4",
     "markitdown[docx]>=0.1.9",
     "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.8",
     "python-docx>=1.2.0",
+    "python-multipart>=0.0.33",
+    "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pypdf>=4.0"]
+
+[project.scripts]
+rag = "rag.cli:main"
+rag-api = "rag.api.app:serve"
 
 [build-system]
 requires = ["hatchling"]
@@ -22,6 +29,7 @@ packages = ["src/rag"]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.1",
     "pypdf>=4.0",
     "pytest>=8.0",
 ]
