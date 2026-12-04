@@ -1,0 +1,68 @@
+name: Validate AWS configuration
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      require_deployment_settings:
+        description: Fail if any additional production setting is missing or invalid.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate existing configuration without deployment
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      PG_HOST: ${{ secrets.PG_HOST }}
+      PG_DATABASE: ${{ secrets.PG_DATABASE }}
+      PG_USER: ${{ secrets.PG_USER }}
+      SAM_STACK_NAME: ${{ secrets.SAM_STACK_NAME }}
+      PG_SECRET_NAME: ${{ vars.PG_SECRET_NAME || secrets.PG_SECRET_NAME }}
+      APP_SECRET_NAME: ${{ vars.APP_SECRET_NAME || secrets.APP_SECRET_NAME }}
+      CLOUDFLARE_SECRET_NAME: ${{ vars.CLOUDFLARE_SECRET_NAME || secrets.CLOUDFLARE_SECRET_NAME }}
+      LAMBDA_SUBNET_IDS: ${{ vars.LAMBDA_SUBNET_IDS || secrets.LAMBDA_SUBNET_IDS }}
+      LAMBDA_SECURITY_GROUP_IDS: ${{ vars.LAMBDA_SECURITY_GROUP_IDS || secrets.LAMBDA_SECURITY_GROUP_IDS }}
+      ALLOWED_ORIGIN: ${{ vars.ALLOWED_ORIGIN || secrets.ALLOWED_ORIGIN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate the seven existing inputs
+        id: baseline
+        run: python scripts/check_deploy_config.py --mode baseline
+
+      - name: Report additional production settings separately
+        if: always()
+        continue-on-error: true
+        run: python scripts/check_deploy_config.py --mode deployment
+
+      - name: Authenticate AWS using the configured GitHub secrets
+        id: credentials
+        if: steps.baseline.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Validate AWS identity and target metadata without SQL or writes
+        if: steps.baseline.outcome == 'success' && steps.credentials.outcome == 'success'
+        run: python scripts/check_deploy_config.py --mode baseline --aws
+
+      - name: Require complete production settings before deployment
+        if: inputs.require_deployment_settings
+        run: python scripts/check_deploy_config.py --mode deployment
