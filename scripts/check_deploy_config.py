@@ -112,30 +112,62 @@ def check_aws_target(env: Mapping[str, str], *, runner=subprocess.run) -> dict[s
         try:
             command = ["aws", "--region", env["AWS_REGION"], *args, "--output", "json", "--no-cli-pager"]
             proc = runner(command, env=dict(env), capture_output=True, text=True, timeout=45, check=False)
-            return json.loads(proc.stdout) if proc.returncode == 0 else None
+            if proc.returncode != 0:
+                # Only recognize fixed AWS CLI error identifiers. Never retain
+                # or print the surrounding message, resource ARN, or inputs.
+                match = re.search(r"An error occurred \(([A-Za-z0-9]+)\) when calling", proc.stderr or "")
+                code = match.group(1) if match else ""
+                if code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}:
+                    return None, "permission_denied"
+                if code in {"ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId", "UnrecognizedClientException", "RequestExpired"}:
+                    return None, "credentials_invalid"
+                if code == "ValidationError" and args[:2] == ["cloudformation", "describe-stacks"]:
+                    return None, "not_found"
+                return None, "failed"
+            try:
+                return json.loads(proc.stdout), "ok"
+            except (ValueError, TypeError):
+                return None, "invalid_response"
         except Exception:
             # CLI errors, malformed replies and timeouts may contain credentials;
             # report only the fixed check name and status to the caller.
-            return None
+            return None, "failed"
 
-    identity = read(["sts", "get-caller-identity"])
-    result["AWS_STS"] = "ok" if isinstance(identity, dict) and identity.get("Account") and identity.get("Arn") else "failed"
+    identity, identity_status = read(["sts", "get-caller-identity"])
+    result["AWS_STS"] = identity_status
+    if identity_status == "ok" and not (isinstance(identity, dict) and identity.get("Account") and identity.get("Arn")):
+        result["AWS_STS"] = "invalid_response"
     if result["AWS_STS"] != "ok":
         return result
-    stack = read(["cloudformation", "describe-stacks", "--stack-name", env["SAM_STACK_NAME"],
+    stack, stack_status = read(["cloudformation", "describe-stacks", "--stack-name", env["SAM_STACK_NAME"],
                   "--query", "{Stacks:Stacks[].{StackName:StackName,StackStatus:StackStatus}}"])
-    result["SAM_STACK_TARGET"] = "ok" if isinstance(stack, dict) and any(
-        row.get("StackName") == env["SAM_STACK_NAME"] for row in stack.get("Stacks", []) if isinstance(row, dict)
-    ) else "failed"
-    databases = read(["rds", "describe-db-instances", "--query", "{DBInstances:DBInstances[].{Endpoint:Endpoint}}"])
-    def endpoint_matches(row):
-        endpoint = row.get("Endpoint") if isinstance(row, dict) else None
-        address = endpoint.get("Address") if isinstance(endpoint, dict) else None
-        return isinstance(address, str) and address.lower() == env["PG_HOST"].lower()
-    result["PG_HOST_RDS_METADATA"] = "ok" if isinstance(databases, dict) and any(
-        endpoint_matches(row)
-        for row in databases.get("DBInstances", []) if isinstance(row, dict)
-    ) else "failed"
+    result["SAM_STACK_TARGET"] = stack_status
+    if stack_status == "ok":
+        rows = stack.get("Stacks") if isinstance(stack, dict) else None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            result["SAM_STACK_TARGET"] = "invalid_response"
+        else:
+            result["SAM_STACK_TARGET"] = "ok" if any(row.get("StackName") == env["SAM_STACK_NAME"] for row in rows) else "not_found"
+    databases, database_status = read(["rds", "describe-db-instances", "--query", "{DBInstances:DBInstances[].{Endpoint:Endpoint}}"])
+    result["PG_HOST_RDS_METADATA"] = database_status
+    if database_status == "ok":
+        rows = databases.get("DBInstances") if isinstance(databases, dict) else None
+        if not isinstance(rows, list):
+            result["PG_HOST_RDS_METADATA"] = "invalid_response"
+        else:
+            addresses = []
+            malformed = False
+            for row in rows:
+                endpoint = row.get("Endpoint") if isinstance(row, dict) else None
+                address = endpoint.get("Address") if isinstance(endpoint, dict) else None
+                if not isinstance(address, str) or not address:
+                    malformed = True
+                else:
+                    addresses.append(address.lower())
+            if env["PG_HOST"].lower() in addresses:
+                result["PG_HOST_RDS_METADATA"] = "ok"
+            else:
+                result["PG_HOST_RDS_METADATA"] = "invalid_response" if malformed else "not_found"
     return result
 
 
@@ -166,7 +198,7 @@ def main(argv=None, *, env: Mapping[str, str] | None = None, runner=subprocess.r
         except OSError:
             print("GITHUB_STEP_SUMMARY: failed")
             return 1
-    return int(any(status in {"missing", "invalid", "failed"} for _, checks in groups for status in checks.values()))
+    return int(any(status not in {"ok", "not_verified", "skipped"} for _, checks in groups for status in checks.values()))
 
 
 if __name__ == "__main__":

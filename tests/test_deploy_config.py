@@ -113,7 +113,7 @@ def test_online_checks_auth_target_and_rds_metadata_without_claiming_sql_connect
 def test_online_checks_reject_wrong_database_target_and_missing_stack():
     result = check_aws_target(baseline(), runner=fake_aws(stack_exists=False, host_matches=False))
     assert result["SAM_STACK_TARGET"] == "failed"
-    assert result["PG_HOST_RDS_METADATA"] == "failed"
+    assert result["PG_HOST_RDS_METADATA"] == "not_found"
 
 
 def test_authentication_failure_skips_other_aws_checks():
@@ -129,7 +129,45 @@ def test_malformed_database_endpoint_fails_without_traceback():
             return subprocess.CompletedProcess(command, 0, '{"DBInstances":[{"Endpoint":null}]}', "")
         return regular(command, **kwargs)
     result = check_aws_target(baseline(), runner=malformed)
-    assert result["PG_HOST_RDS_METADATA"] == "failed"
+    assert result["PG_HOST_RDS_METADATA"] == "invalid_response"
+
+
+@pytest.mark.parametrize("error_code,status", [
+    ("AccessDenied", "permission_denied"),
+    ("AccessDeniedException", "permission_denied"),
+    ("UnauthorizedOperation", "permission_denied"),
+    ("ExpiredToken", "credentials_invalid"),
+    ("InvalidClientTokenId", "credentials_invalid"),
+    ("UntrustedSecretMarker", "failed"),
+])
+def test_rds_cli_errors_have_safe_distinct_statuses(error_code, status, capsys):
+    regular = fake_aws()
+    def denied(command, **kwargs):
+        if "rds" in command:
+            error = f"An error occurred ({error_code}) when calling the DescribeDBInstances operation: secret-never-print"
+            return subprocess.CompletedProcess(command, 254, "", error)
+        return regular(command, **kwargs)
+    result = check_aws_target(baseline(), runner=denied)
+    assert result["PG_HOST_RDS_METADATA"] == status
+    assert main(["--mode", "baseline", "--aws"], env=baseline(), runner=denied) == 1
+    captured = capsys.readouterr()
+    assert "secret-never-print" not in captured.out + captured.err
+    assert "UntrustedSecretMarker" not in captured.out + captured.err
+
+
+def test_successful_rds_response_with_no_matching_host_is_failure_not_permission_denial(capsys):
+    assert main(["--mode", "baseline", "--aws"], env=baseline(), runner=fake_aws(host_matches=False)) == 1
+    assert "PG_HOST_RDS_METADATA: not_found" in capsys.readouterr().out
+
+
+def test_invalid_rds_json_has_distinct_status_and_does_not_echo_contents():
+    regular = fake_aws()
+    def malformed(command, **kwargs):
+        if "rds" in command:
+            return subprocess.CompletedProcess(command, 0, "secret-invalid-json-never-print", "")
+        return regular(command, **kwargs)
+    result = check_aws_target(baseline(), runner=malformed)
+    assert result["PG_HOST_RDS_METADATA"] == "invalid_response"
 
 
 def test_cli_never_prints_values_or_exception_messages(capsys):
