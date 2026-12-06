@@ -94,10 +94,13 @@ def validate_deployment(env: Mapping[str, str]) -> dict[str, str]:
         "LAMBDA_SECURITY_GROUP_IDS": lambda value: ids(value, "sg"),
         "ALLOWED_ORIGIN": _origin,
     }
-    return {
+    result = {
         name: "missing" if not _present(env.get(name)) else "ok" if validators[name](env[name]) else "invalid"
         for name in DEPLOYMENT_NAMES
     }
+    if not _present(env.get("ALLOWED_ORIGIN")):
+        result["ALLOWED_ORIGIN"] = "not_configured"
+    return result
 
 
 def check_aws_target(env: Mapping[str, str], *, runner=subprocess.run) -> dict[str, str]:
@@ -198,7 +201,7 @@ def main(argv=None, *, env: Mapping[str, str] | None = None, runner=subprocess.r
         except OSError:
             print("GITHUB_STEP_SUMMARY: failed")
             return 1
-    return int(any(status not in {"ok", "not_verified", "skipped"} for _, checks in groups for status in checks.values()))
+    return int(any(status not in {"ok", "not_verified", "skipped", "not_configured"} for _, checks in groups for status in checks.values()))
 
 
 if __name__ == "__main__":

@@ -65,8 +65,30 @@ def test_temporary_credentials_require_session_token():
 
 def test_additional_configuration_is_separate_and_complete():
     assert all(validate_baseline(baseline())[name] == "ok" for name in BASELINE_NAMES)
-    assert validate_deployment({}) == {name: "missing" for name in DEPLOYMENT_NAMES}
+    assert validate_deployment({}) == {
+        name: "not_configured" if name == "ALLOWED_ORIGIN" else "missing" for name in DEPLOYMENT_NAMES
+    }
     assert validate_deployment(deployment()) == {name: "ok" for name in DEPLOYMENT_NAMES}
+
+
+@pytest.mark.parametrize("origin", [None, "", " \t"])
+def test_origin_can_be_left_unconfigured_without_blocking_deployment(origin):
+    env = {**baseline(), **deployment()}
+    if origin is None:
+        env.pop("ALLOWED_ORIGIN")
+    else:
+        env["ALLOWED_ORIGIN"] = origin
+    assert validate_deployment(env)["ALLOWED_ORIGIN"] == "not_configured"
+    assert main(["--mode", "deployment"], env=env) == 0
+    assert main(["--mode", "all"], env=env) == 0
+
+
+def test_optional_origin_does_not_make_other_deployment_settings_optional():
+    env = deployment()
+    env.pop("ALLOWED_ORIGIN")
+    env.pop("PG_SECRET_NAME")
+    assert validate_deployment(env)["PG_SECRET_NAME"] == "missing"
+    assert main(["--mode", "deployment"], env=env) == 1
 
 
 @pytest.mark.parametrize("name,value", [

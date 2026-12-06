@@ -112,6 +112,11 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/check_deploy_config.py --mode all
+          # SAM requires literal quotes to explicitly clear a string parameter.
+          allowed_origin_override="AllowedOrigin=$ALLOWED_ORIGIN"
+          if [[ -z "${ALLOWED_ORIGIN//[[:space:]]/}" ]]; then
+            allowed_origin_override='AllowedOrigin=""'
+          fi
           sam deploy \
             --resolve-s3 \
             --no-confirm-changeset \
@@ -128,4 +133,4 @@ jobs:
               "RagSecretName=$CLOUDFLARE_SECRET_NAME" \
               "LambdaSubnetIds=$LAMBDA_SUBNET_IDS" \
               "LambdaSecurityGroupIds=$LAMBDA_SECURITY_GROUP_IDS" \
-              "AllowedOrigin=$ALLOWED_ORIGIN"
+              "$allowed_origin_override"

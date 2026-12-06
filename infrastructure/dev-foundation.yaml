@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Minimal single-AZ RAG development foundation in an existing VPC: isolated
   private Lambda subnet, public NAT egress, project-scoped S3 gateway endpoint,
-  and retained generated API authentication secret. Existing shared routes,
+  and optional retained API authentication secret (existing secret reused by default). Existing shared routes,
   subnets, security groups, RDS, and endpoints are not modified.
 
 Metadata:
@@ -43,7 +43,15 @@ Parameters:
     Type: String
     Default: rag/app
     AllowedPattern: '[a-zA-Z0-9/_+=.@-]+'
-    Description: Name of a new API authentication secret; no secret value is supplied.
+    Description: Existing API secret name reused by default; no secret value is supplied.
+  CreateAppSecret:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Opt in only when AppSecretName does not already exist.
+
+Conditions:
+  OwnsAppSecret: !Equals [!Ref CreateAppSecret, "true"]
 
 Resources:
   PrivateSubnet:
@@ -149,14 +157,16 @@ Resources:
 
   AppApiSecret:
     Type: AWS::SecretsManager::Secret
+    Condition: OwnsAppSecret
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
-        why: Bootstraps the missing HTTP API key with service-generated randomness.
+        why: Optional bootstrap only; a manually created API key is reused without ownership or value changes by default.
         must:
           - Retain on deletion or replacement so infrastructure rollback does not silently rotate client credentials.
           - Never output the secret value; distribute it through an authorized secret access workflow.
+          - Create only when explicitly requested and the configured secret name is unused.
     Properties:
       Name: !Ref AppSecretName
       Description: RAG HTTP API authentication key; retained independently of development network teardown.
@@ -187,5 +197,6 @@ Outputs:
     Description: Secret name to pass to the RAG SAM stack; contains no API key value.
     Value: !Ref AppSecretName
   AppSecretArn:
+    Condition: OwnsAppSecret
     Description: Retained secret ARN for metadata and permission management; contains no API key value.
     Value: !Ref AppApiSecret

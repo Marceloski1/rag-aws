@@ -41,8 +41,9 @@ Parameters:
 
   AllowedOrigin:
     Type: String
-    AllowedPattern: "https?://[^,* ]+"
-    Description: Origen CORS del frontend en produccion
+    Default: ""
+    AllowedPattern: "(?:https?://[^,* ]+)?"
+    Description: Origen CORS opcional; vacio deshabilita acceso desde otros origenes
 
   PgHost:
     Type: String
@@ -60,6 +61,9 @@ Parameters:
     Type: String
     Default: ""
     Description: Opcional, por defecto usa username del secreto RDS
+
+Conditions:
+  HasAllowedOrigin: !Not [!Equals [!Ref AllowedOrigin, ""]]
 
 Globals:
   Function:
@@ -215,15 +219,18 @@ Resources:
     Type: AWS::Serverless::HttpApi
     Properties:
       CorsConfiguration:
-        AllowOrigins:
-          - !Ref AllowedOrigin
-        AllowHeaders:
-          - content-type
-          - x-api-key
-        AllowMethods:
-          - GET
-          - POST
-          - OPTIONS
+        Fn::If:
+          - HasAllowedOrigin
+          - AllowOrigins:
+              - !Ref AllowedOrigin
+            AllowHeaders:
+              - content-type
+              - x-api-key
+            AllowMethods:
+              - GET
+              - POST
+              - OPTIONS
+          - !Ref AWS::NoValue
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
         ThrottlingRateLimit: 10
