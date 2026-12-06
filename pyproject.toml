@@ -11,11 +11,12 @@ dependencies = [
     "psycopg[binary]>=3.3.8",
     "python-docx>=1.2.0",
     "python-multipart>=0.0.33",
+    "pypdf>=4.0",
     "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pypdf>=4.0"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 rag = "rag.cli:main"
@@ -31,6 +32,5 @@ packages = ["src/rag"]
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
-    "pypdf>=4.0",
     "pytest>=8.0",
 ]

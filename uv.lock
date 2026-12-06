@@ -913,6 +913,7 @@ dependencies = [
     { name = "markitdown", extra = ["docx"] },
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pypdf" },
     { name = "python-docx" },
     { name = "python-multipart" },
     { name = "uvicorn" },
@@ -920,14 +921,12 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
-    { name = "pypdf" },
     { name = "pytest" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "httpx" },
-    { name = "pypdf" },
     { name = "pytest" },
 ]
 
@@ -938,7 +937,7 @@ requires-dist = [
     { name = "markitdown", extras = ["docx"], specifier = ">=0.1.9" },
     { name = "pgvector", specifier = ">=0.5.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.8" },
-    { name = "pypdf", marker = "extra == 'dev'", specifier = ">=4.0" },
+    { name = "pypdf", specifier = ">=4.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "python-docx", specifier = ">=1.2.0" },
     { name = "python-multipart", specifier = ">=0.0.33" },
@@ -949,7 +948,6 @@ provides-extras = ["dev"]
 [package.metadata.requires-dev]
 dev = [
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "pypdf", specifier = ">=4.0" },
     { name = "pytest", specifier = ">=8.0" },
 ]
 
