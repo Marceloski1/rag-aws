@@ -43,10 +43,12 @@ class IngestUploadResult(BaseModel):
     archivo: str
     chunks: int
     doc_id: str
+    estado: str = "procesado"
 
 
 class IngestUploadResponse(BaseModel):
     archivos_procesados: int
+    archivos_aceptados: int = 0
     total_chunks: int
     detalles: list[IngestUploadResult]
     errores: list[dict[str, str]] = []

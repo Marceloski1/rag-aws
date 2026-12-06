@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
@@ -24,7 +25,8 @@ def setup_fake_container(tmp_path):
     }
     c = build_container(Settings.from_env(env))
     set_container(c)
-    return c
+    yield c
+    set_container(None)
 
 
 client = TestClient(app)
@@ -79,3 +81,133 @@ def test_list_documents(setup_fake_container):
     assert resp.status_code == 200
     data = resp.json()
     assert data["total_documentos"] >= 1
+
+
+@pytest.mark.parametrize("method,path", [
+    ("post", "/api/v1/query"),
+    ("post", "/api/v1/query/stream"),
+    ("get", "/api/v1/documents"),
+    ("post", "/api/v1/ingest/upload"),
+])
+def test_private_routes_reject_missing_api_key(setup_fake_container, monkeypatch, method, path):
+    c = setup_fake_container
+    c.settings = replace(c.settings, env={"APP_SECRET_NAME": "rag/app"})
+    monkeypatch.setenv("RAG_APP", '{"api_key":"test-private-key"}')
+    resp = getattr(client, method)(path)
+    assert resp.status_code == 401
+
+
+def test_api_key_accepts_valid_key_and_rejects_wrong_key(setup_fake_container, monkeypatch):
+    c = setup_fake_container
+    c.settings = replace(c.settings, env={"APP_SECRET_NAME": "rag/app"})
+    monkeypatch.setenv("RAG_APP", '{"api_key":"test-private-key"}')
+    assert client.get("/api/v1/documents", headers={"x-api-key": "wrong"}).status_code == 401
+    assert client.get("/api/v1/documents", headers={"x-api-key": "test-private-key"}).status_code == 200
+
+
+def test_production_without_auth_configuration_fails_closed(setup_fake_container):
+    c = setup_fake_container
+    c.settings = replace(c.settings, app_env="production")
+    assert client.get("/api/v1/documents").status_code == 503
+
+
+def test_secret_failure_does_not_leak_details(setup_fake_container, monkeypatch):
+    c = setup_fake_container
+    c.settings = replace(c.settings, env={"APP_SECRET_NAME": "rag/app"})
+    def unavailable(name):
+        raise RuntimeError("password=do-not-expose")
+    monkeypatch.setattr(c.secrets, "get_json", unavailable)
+    resp = client.get("/api/v1/documents", headers={"x-api-key": "test"})
+    assert resp.status_code == 503
+    assert "do-not-expose" not in resp.text
+
+
+def test_health_with_cloud_providers_does_not_call_localhost(setup_fake_container, monkeypatch):
+    import rag.api.routes as routes
+    c = setup_fake_container
+    c.settings = replace(c.settings, llm_provider="cloudflare", embedding_provider="cloudflare")
+    def forbidden(*args, **kwargs):
+        pytest.fail("Cloud health must not contact LM Studio")
+    monkeypatch.setattr(routes.urllib.request, "urlopen", forbidden)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["llm_studio"] == "no_aplica"
+
+
+def test_s3_upload_is_accepted_without_running_ingestion_twice(setup_fake_container, monkeypatch):
+    c = setup_fake_container
+    c.settings = replace(c.settings, object_provider="s3")
+    from rag.services.ingestion import IngestionService
+    def forbidden(*args, **kwargs):
+        pytest.fail("S3 notification owns ingestion")
+    monkeypatch.setattr(IngestionService, "ingest_key", forbidden)
+    resp = client.post("/api/v1/ingest/upload", files={"files": ("manual.txt", b"contenido", "text/plain")})
+    assert resp.status_code == 202
+    assert resp.json()["archivos_procesados"] == 0
+    assert resp.json()["archivos_aceptados"] == 1
+    assert resp.json()["detalles"][0]["estado"] == "pendiente"
+    assert c.objects.get("docs/manual.txt") == b"contenido"
+
+
+def test_query_errors_do_not_expose_provider_credentials(setup_fake_container, monkeypatch):
+    from rag.services.query import QueryService
+    def fail(*args, **kwargs):
+        raise RuntimeError("password=do-not-expose")
+    monkeypatch.setattr(QueryService, "ask", fail)
+    resp = client.post("/api/v1/query", json={"pregunta": "hola"})
+    assert resp.status_code == 500
+    assert "do-not-expose" not in resp.text
+
+
+def test_cors_uses_origin_from_production_env_file(tmp_path, monkeypatch):
+    import importlib
+    import rag.api.app as app_module
+    try:
+        with monkeypatch.context() as patch:
+            patch.chdir(tmp_path)
+            patch.setenv("APP_ENV", "production")
+            patch.delenv("ALLOWED_ORIGIN", raising=False)
+            (tmp_path / ".env.production").write_text("ALLOWED_ORIGIN=https://frontend.example\n", encoding="utf-8")
+            local_client = TestClient(importlib.reload(app_module).app)
+            resp = local_client.get("/health", headers={"origin": "https://frontend.example"})
+            assert resp.headers.get("access-control-allow-origin") == "https://frontend.example"
+            other = local_client.get("/health", headers={"origin": "https://untrusted.example"})
+            assert "access-control-allow-origin" not in other.headers
+    finally:
+        importlib.reload(app_module)
+
+
+@pytest.mark.parametrize("origin", [None, "", "*"])
+def test_production_cors_does_not_allow_unconfigured_or_wildcard_origin(tmp_path, monkeypatch, origin):
+    import importlib
+    import rag.api.app as app_module
+    try:
+        with monkeypatch.context() as patch:
+            patch.chdir(tmp_path)
+            patch.setenv("APP_ENV", "production")
+            if origin is None:
+                patch.delenv("ALLOWED_ORIGIN", raising=False)
+            else:
+                patch.setenv("ALLOWED_ORIGIN", origin)
+            local_client = TestClient(importlib.reload(app_module).app)
+            resp = local_client.get("/health", headers={"origin": "https://untrusted.example"})
+            assert resp.status_code == 200
+            assert "access-control-allow-origin" not in resp.headers
+    finally:
+        importlib.reload(app_module)
+
+
+def test_development_cors_wildcard_does_not_advertise_credentials(tmp_path, monkeypatch):
+    import importlib
+    import rag.api.app as app_module
+    try:
+        with monkeypatch.context() as patch:
+            patch.chdir(tmp_path)
+            patch.setenv("APP_ENV", "development")
+            patch.setenv("ALLOWED_ORIGIN", "*")
+            local_client = TestClient(importlib.reload(app_module).app)
+            resp = local_client.get("/health", headers={"origin": "http://localhost:3000"})
+            assert resp.headers.get("access-control-allow-origin") == "*"
+            assert "access-control-allow-credentials" not in resp.headers
+    finally:
+        importlib.reload(app_module)

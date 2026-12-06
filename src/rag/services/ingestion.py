@@ -5,6 +5,7 @@ import json
 import logging
 
 from rag.core.container import Container
+from rag.core.errors import ProviderError
 from rag.core.models import VectorRecord
 from rag.services.chunking import split_text
 from rag.services.extraction import extract_text
@@ -52,6 +53,8 @@ def embed_and_upsert(c: Container, rows: list[dict]) -> int:
     for i in range(0, len(rows), batch_size):
         batch = rows[i:i + batch_size]
         vectors = c.embeddings.embed_documents([r["text"] for r in batch])
+        if len(vectors) != len(batch) or any(len(v) != c.embeddings.dimensions for v in vectors):
+            raise ProviderError("El proveedor devolvió embeddings incompletos o con dimensiones incorrectas")
         c.vectors.upsert([
             VectorRecord(r["id"], v, build_metadata(c, r["source"], r["doc_id"], r["index"], r["text"]))
             for r, v in zip(batch, vectors)
@@ -77,13 +80,15 @@ class IngestionService:
         mkey = manifest_key(self.c, doc_id)
         previous_ids = {r["id"] for r in read_manifest(self.c, mkey)}
 
-        write_manifest(self.c, mkey, rows)
         self.c.vectors.ensure_index(self.c.embeddings.dimensions, s.metric)
         n = embed_and_upsert(self.c, rows)
 
         stale = list(previous_ids - {r["id"] for r in rows})
         if stale:
             self.c.vectors.delete(stale)
+        # Preserve the previous IDs until every write and stale deletion succeeds.
+        # A failed attempt can then be retried without losing the cleanup set.
+        write_manifest(self.c, mkey, rows)
 
         log.info("ingest ok key=%s chunks=%d stale_deleted=%d index=%s",
                  key, n, len(stale), self.c.index_name)

@@ -69,3 +69,14 @@ def test_from_env_loads_specific_app_env(tmp_path, monkeypatch):
     settings = Settings.from_env()
     assert settings.app_env == "production"
     assert settings.embedding_provider == "cloudflare"
+
+
+def test_production_never_falls_back_to_development_credentials(tmp_path, monkeypatch):
+    (tmp_path / ".env.development").write_text("PG_PASSWORD=local-password\nEMBEDDING_PROVIDER=openai_compat\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("PG_PASSWORD", raising=False)
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    settings = Settings.from_env()
+    assert settings.get("PG_PASSWORD") is None
+    assert settings.embedding_provider == "cloudflare"

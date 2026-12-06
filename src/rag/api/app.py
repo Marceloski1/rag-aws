@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from rag.api.routes import router
+from rag.core.settings import Settings
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("rag.api")
@@ -19,13 +20,16 @@ app = FastAPI(
 )
 
 # Configurar CORS para permitir comunicación con el frontend
-allowed_origins_env = os.environ.get("ALLOWED_ORIGIN", "*")
+cors_settings = Settings.from_env()
+allowed_origins_env = cors_settings.get("ALLOWED_ORIGIN", "*")
 allowed_origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
+if cors_settings.app_env.lower() != "development" and "*" in allowed_origins:
+    allowed_origins = []
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins if allowed_origins else ["*"],
-    allow_credentials=True,
+    allow_origins=allowed_origins,
+    allow_credentials=bool(allowed_origins) and "*" not in allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

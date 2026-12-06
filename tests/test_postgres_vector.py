@@ -84,7 +84,7 @@ def test_pgvector_upsert():
     mock_cursor.executemany.assert_called_once()
     sql, params = mock_cursor.executemany.call_args[0]
     assert "INSERT INTO rag_vectors" in sql
-    assert "ON CONFLICT (id) DO UPDATE" in sql
+    assert "ON CONFLICT (index_name, id) DO UPDATE" in sql
     assert len(params) == 2
     assert params[0][0] == "rec-1"
     assert params[0][1] == "test-index"
@@ -149,3 +149,35 @@ def test_registry_creates_pgvector():
     settings = Settings.from_env({"VECTOR_PROVIDER": "pgvector"})
     store = registry.create("vector", "pgvector", settings)
     assert isinstance(store, PgVectorStore)
+
+
+def test_pgvector_uses_configured_secret_username_and_password():
+    secrets = MagicMock()
+    secrets.get_json.return_value = {"username": "rds_owner", "password": "secret-password"}
+    store = PgVectorStore.from_settings(Settings.from_env({
+        "APP_ENV": "production", "PG_HOST": "db.example.com", "PG_SECRET_NAME": "rag/database",
+    }), secrets)
+    assert store.user == "rds_owner"
+    assert store.password == "secret-password"
+    assert store.sslmode == "require"
+
+
+def test_pgvector_does_not_read_a_hardcoded_secret():
+    secrets = MagicMock()
+    secrets.get_json.side_effect = AssertionError("No secret configured")
+    store = PgVectorStore.from_settings(Settings.from_env({"PG_PASSWORD": "explicit"}), secrets)
+    assert store.password == "explicit"
+    secrets.get_json.assert_not_called()
+
+
+def test_pgvector_secret_failure_is_not_silently_replaced_by_default_password():
+    secrets = MagicMock()
+    secrets.get_json.side_effect = RuntimeError("password=do-not-expose")
+    with pytest.raises(ConfigError) as exc:
+        PgVectorStore.from_settings(Settings.from_env({"PG_SECRET_NAME": "rag/database"}), secrets)
+    assert "do-not-expose" not in str(exc.value)
+
+
+def test_pgvector_production_requires_credentials():
+    with pytest.raises(ConfigError):
+        PgVectorStore.from_settings(Settings.from_env({"APP_ENV": "production", "PG_HOST": "db.example.com"}))

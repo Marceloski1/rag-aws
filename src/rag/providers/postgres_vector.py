@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from threading import RLock
 from typing import Any, Sequence
 
 from rag.core.errors import ConfigError
@@ -35,16 +36,35 @@ class PgVectorStore(VectorStore):
         self.sslmode = sslmode
         self.table = table
         self._conn = conn
+        self._lock = RLock()
 
     @classmethod
     def from_settings(cls, settings: Settings, secrets=None) -> "PgVectorStore":
+        production = settings.app_env.lower() != "development"
+        password = settings.get("PG_PASSWORD")
+        user = settings.get("PG_USER")
+        secret_name = settings.get("PG_SECRET_NAME")
+        if secret_name:
+            if secrets is None:
+                raise ConfigError("PG_SECRET_NAME requiere un proveedor de secretos")
+            try:
+                creds = secrets.get_json(secret_name)
+            except Exception:
+                raise ConfigError("No se pudo leer el secreto de PostgreSQL") from None
+            password = creds.get("password") or creds.get("PG_PASSWORD") or creds.get("pg_password")
+            user = user or creds.get("username") or creds.get("pg_user")
+            if not isinstance(password, str) or not password:
+                raise ConfigError("El secreto de PostgreSQL no contiene password")
+        if production and (not password or not user):
+            raise ConfigError("Configura las credenciales de PostgreSQL mediante PG_SECRET_NAME o PG_USER/PG_PASSWORD")
+
         return cls(
-            host=settings.get("PG_HOST", "localhost") or "localhost",
+            host=settings.require("PG_HOST") if production else settings.get("PG_HOST", "localhost"),
             port=int(settings.get("PG_PORT", "5432") or "5432"),
             dbname=settings.get("PG_DATABASE", "rag") or "rag",
-            user=settings.get("PG_USER", "postgres") or "postgres",
-            password=settings.get("PG_PASSWORD", "postgres") or "postgres",
-            sslmode=settings.get("PG_SSLMODE", "disable") or "disable",
+            user=user or "postgres",
+            password=password or "postgres",
+            sslmode=settings.get("PG_SSLMODE", "require" if production else "disable"),
             table=settings.get("PG_TABLE", "rag_vectors") or "rag_vectors",
         )
 
@@ -61,12 +81,14 @@ class PgVectorStore(VectorStore):
             password=self.password,
             sslmode=self.sslmode,
             autocommit=True,
+            connect_timeout=5,
         )
         return self._conn
 
     def ensure_index(self, dimensions: int, metric: str = "cosine") -> None:
         conn = self._connect()
-        with conn.cursor() as cur:
+        with self._lock, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"rag-schema:{self.table}",))
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
             # Si la tabla ya existe, verificar que las dimensiones coincidan
@@ -87,13 +109,38 @@ class PgVectorStore(VectorStore):
             cur.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {self.table} (
-                    id TEXT PRIMARY KEY,
+                    id TEXT NOT NULL,
                     index_name TEXT NOT NULL,
                     embedding vector({dimensions}),
-                    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb
+                    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    PRIMARY KEY (index_name, id)
                 );
                 """
             )
+            # Upgrade the original id-only key atomically, preserving all rows.
+            # Table names are restricted to a single SQL identifier in __init__.
+            cur.execute(f"""
+                DO $migration$
+                DECLARE pk_name text; pk_columns text[];
+                BEGIN
+                    SELECT c.conname,
+                           ARRAY(SELECT a.attname::text
+                                 FROM unnest(c.conkey) WITH ORDINALITY k(attnum, position)
+                                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                                 ORDER BY k.position)
+                    INTO pk_name, pk_columns
+                    FROM pg_constraint c
+                    WHERE c.conrelid = '{self.table}'::regclass AND c.contype = 'p';
+                    IF pk_columns = ARRAY['id'] THEN
+                        EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', '{self.table}', pk_name);
+                        ALTER TABLE {self.table} ADD PRIMARY KEY (index_name, id);
+                    ELSIF pk_name IS NULL THEN
+                        ALTER TABLE {self.table} ADD PRIMARY KEY (index_name, id);
+                    ELSIF pk_columns <> ARRAY['index_name', 'id'] THEN
+                        RAISE EXCEPTION 'Unexpected vector table primary key';
+                    END IF;
+                END $migration$;
+            """)
             cur.execute(
                 f"CREATE INDEX IF NOT EXISTS idx_{self.table}_index_name ON {self.table} (index_name);"
             )
@@ -115,10 +162,9 @@ class PgVectorStore(VectorStore):
         sql = f"""
         INSERT INTO {self.table} (id, index_name, embedding, metadata)
         VALUES (%s, %s, %s::vector, %s::jsonb)
-        ON CONFLICT (id) DO UPDATE SET
+        ON CONFLICT (index_name, id) DO UPDATE SET
             embedding = EXCLUDED.embedding,
-            metadata = EXCLUDED.metadata,
-            index_name = EXCLUDED.index_name
+            metadata = EXCLUDED.metadata
         """
         params = [
             (
@@ -129,7 +175,7 @@ class PgVectorStore(VectorStore):
             )
             for r in records
         ]
-        with conn.cursor() as cur:
+        with self._lock, conn.cursor() as cur:
             cur.executemany(sql, params)
 
     def query(
@@ -156,7 +202,7 @@ class PgVectorStore(VectorStore):
         ORDER BY embedding <=> %s::vector
         LIMIT %s
         """
-        with conn.cursor() as cur:
+        with self._lock, conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
             return [
@@ -173,5 +219,24 @@ class PgVectorStore(VectorStore):
             return
         conn = self._connect()
         sql = f"DELETE FROM {self.table} WHERE index_name = %s AND id = ANY(%s)"
-        with conn.cursor() as cur:
+        with self._lock, conn.cursor() as cur:
             cur.execute(sql, (self.index_name, list(ids)))
+
+    def check_health(self) -> None:
+        with self._lock, self._connect().cursor() as cur:
+            cur.execute("SELECT 1")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def list_documents(self) -> list[dict]:
+        with self._lock, self._connect().cursor() as cur:
+            cur.execute(
+                f"SELECT metadata->>'source', count(*) FROM {self.table} "
+                "WHERE index_name = %s GROUP BY metadata->>'source' ORDER BY 1",
+                (self.index_name,),
+            )
+            return [{"archivo": row[0] or "desconocido", "chunks": row[1]} for row in cur.fetchall()]

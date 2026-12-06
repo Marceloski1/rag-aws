@@ -85,8 +85,6 @@ class Settings:
             env_path = Path(f".env.{app_env}")
             if env_path.is_file():
                 file_vars = _load_env_file(env_path)
-            elif Path(".env.development").is_file():
-                file_vars = _load_env_file(Path(".env.development"))
             else:
                 file_vars = {}
             e = {**file_vars, **os.environ}

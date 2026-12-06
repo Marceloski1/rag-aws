@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hmac
 import logging
 import urllib.request
 from pathlib import Path
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from rag.api.schemas import (
@@ -21,60 +22,81 @@ from rag.api.schemas import (
 from rag.core.container import get_container
 from rag.core.errors import ProviderError
 from rag.services.extraction import SUPPORTED_EXTENSIONS
-from rag.services.ingestion import IngestionService
+from rag.services.ingestion import IngestionService, doc_id_for
 from rag.services.query import QueryService
 
 log = logging.getLogger("rag.api")
 router = APIRouter()
 
 
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    try:
+        c = get_container()
+        secret_name = c.settings.get("APP_SECRET_NAME")
+        if not secret_name:
+            if c.settings.app_env.lower() != "development":
+                raise HTTPException(status_code=503, detail="Autenticación no configurada")
+            return
+        expected = c.secrets.get_json(secret_name).get("api_key")
+        if not isinstance(expected, str) or not expected:
+            raise HTTPException(status_code=503, detail="Autenticación no disponible")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.error("No se pudo cargar la autenticación (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Autenticación no disponible") from None
+    if not x_api_key or not hmac.compare_digest(expected.encode(), x_api_key.encode()):
+        raise HTTPException(status_code=401, detail="No autorizado")
+
+
 @router.get("/health", response_model=HealthResponse, tags=["Sistema"])
 def health_check() -> HealthResponse:
-    c = get_container()
-    pg_status = "desconocido"
-    llm_status = "desconocido"
-
-    # Verificar PostgreSQL
     try:
-        import psycopg
-
-        host = c.settings.get("PG_HOST", "localhost")
-        port = int(c.settings.get("PG_PORT", "5432"))
-        dbname = c.settings.get("PG_DATABASE", "rag")
-        user = c.settings.get("PG_USER", "postgres")
-        pwd = c.settings.get("PG_PASSWORD", "postgres")
-        sslmode = c.settings.get("PG_SSLMODE", "disable")
-
-        with psycopg.connect(
-            f"host={host} port={port} dbname={dbname} user={user} password={pwd} sslmode={sslmode}",
-            connect_timeout=2,
-        ) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1;")
-                pg_status = "conectado"
+        c = get_container()
     except Exception as exc:
-        pg_status = f"error: {exc}"
-
-    # Verificar LM Studio
-    base_url = c.settings.get("OPENAI_BASE_URL", "http://localhost:1234/v1")
-    try:
-        req = urllib.request.Request(f"{base_url}/models", method="GET")
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            if resp.status == 200:
-                llm_status = "conectado"
-    except Exception as exc:
-        llm_status = f"error: {exc}"
-
-    overall = "ok" if pg_status == "conectado" and llm_status == "conectado" else "degradado"
+        log.error("Configuración de salud no disponible (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Servicio no disponible") from None
+    pg_status = "no_aplica"
+    llm_status = "no_aplica"
+    overall = "ok"
+    if c.settings.vector_provider == "pgvector":
+        try:
+            c.vectors.check_health()
+            pg_status = "conectado"
+        except Exception as exc:
+            log.error("Fallo de salud PostgreSQL (%s)", type(exc).__name__)
+            pg_status = "error"
+            overall = "degradado"
+    if c.settings.llm_provider == "openai_compat":
+        base_url = c.settings.get("OPENAI_BASE_URL", "http://localhost:1234/v1")
+        headers = {}
+        if key := c.settings.get("OPENAI_API_KEY"):
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            req = urllib.request.Request(f"{base_url.rstrip('/')}/models", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                llm_status = "conectado" if resp.status == 200 else "error"
+        except Exception as exc:
+            log.error("Fallo de salud LLM local (%s)", type(exc).__name__)
+            llm_status = "error"
+        if llm_status != "conectado":
+            overall = "degradado"
     return HealthResponse(
         status=overall,
         postgres=pg_status,
         llm_studio=llm_status,
-        detalles={"embedding_model": c.embeddings.model_id, "llm_model": c.llm.model_id},
+        detalles={
+            "embedding_provider": c.settings.embedding_provider,
+            "llm_provider": c.settings.llm_provider,
+            "vector_provider": c.settings.vector_provider,
+            "embedding_model": c.embeddings.model_id,
+            "llm_model": c.llm.model_id,
+            "cloud_connectivity": "no_comprobada",
+        },
     )
 
 
-@router.post("/api/v1/query", response_model=QueryResponse, tags=["RAG"])
+@router.post("/api/v1/query", dependencies=[Depends(require_api_key)], response_model=QueryResponse, tags=["RAG"])
 def query_rag(body: QueryRequest) -> QueryResponse:
     c = get_container()
     svc = QueryService(c)
@@ -82,22 +104,22 @@ def query_rag(body: QueryRequest) -> QueryResponse:
         result = svc.ask(body.pregunta.strip(), top_k=body.top_k)
         return QueryResponse(**result)
     except ProviderError as exc:
-        log.error("Error del proveedor de IA: %s", exc)
+        log.error("Error del proveedor de IA (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Error en el proveedor de IA: {exc}",
+            detail="El proveedor de IA no está disponible",
         )
     except Exception as exc:
-        log.exception("Error interno procesando consulta")
+        log.error("Error interno procesando consulta (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            detail="Error interno",
         )
 
 
-@router.post("/api/v1/query/stream", tags=["RAG"])
+@router.post("/api/v1/query/stream", dependencies=[Depends(require_api_key)], tags=["RAG"])
 async def query_rag_stream(body: QueryRequest):
-    """Retorna la respuesta en tiempo real vía Server-Sent Events (SSE)."""
+    """Entrega por SSE la respuesta completa; no transmite tokens del proveedor."""
     c = get_container()
     svc = QueryService(c)
 
@@ -115,59 +137,34 @@ async def query_rag_stream(body: QueryRequest):
             }
             yield f"data: {json.dumps(sources_event, ensure_ascii=False)}\n\n"
 
-            # Enviar texto de la respuesta simulando o transmitiendo chunks
+            # La generación termina antes de repartir el texto en eventos SSE.
             full_text = result.get("respuesta", "")
             words = full_text.split(" ")
             for i, word in enumerate(words):
                 chunk = word + (" " if i < len(words) - 1 else "")
                 yield f"data: {json.dumps({'tipo': 'delta', 'contenido': chunk}, ensure_ascii=False)}\n\n"
-                await asyncio.sleep(0.02)  # Pequeño retardo para visualización fluida en frontend
 
             yield f"data: {json.dumps({'tipo': 'fin'}, ensure_ascii=False)}\n\n"
         except Exception as exc:
-            yield f"data: {json.dumps({'tipo': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
+            log.error("Error de consulta SSE (%s)", type(exc).__name__)
+            yield f"data: {json.dumps({'tipo': 'error', 'error': 'Error interno'}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
-@router.get("/api/v1/documents", response_model=DocumentsResponse, tags=["Documentos"])
+@router.get("/api/v1/documents", dependencies=[Depends(require_api_key)], response_model=DocumentsResponse, tags=["Documentos"])
 def list_documents() -> DocumentsResponse:
     c = get_container()
     docs: list[dict] = []
     total_chunks = 0
 
-    # Si el proveedor es pgvector, consultar conteo agrupado por documento
     if c.settings.vector_provider == "pgvector":
         try:
-            import psycopg
-
-            host = c.settings.get("PG_HOST", "localhost")
-            port = int(c.settings.get("PG_PORT", "5432"))
-            dbname = c.settings.get("PG_DATABASE", "rag")
-            user = c.settings.get("PG_USER", "postgres")
-            pwd = c.settings.get("PG_PASSWORD", "postgres")
-            sslmode = c.settings.get("PG_SSLMODE", "disable")
-
-            with psycopg.connect(
-                f"host={host} port={port} dbname={dbname} user={user} password={pwd} sslmode={sslmode}"
-            ) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT COALESCE(metadata->>'source', 'desconocido') AS doc, COUNT(*) as cnt
-                        FROM rag_vectors
-                        WHERE index_name = %s
-                        GROUP BY doc
-                        ORDER BY doc ASC;
-                        """,
-                        (c.index_name,),
-                    )
-                    for r in cur.fetchall():
-                        cnt = int(r[1])
-                        total_chunks += cnt
-                        docs.append({"archivo": r[0], "chunks": cnt})
+            docs = c.vectors.list_documents()
+            total_chunks = sum(d["chunks"] for d in docs)
         except Exception as exc:
-            log.warning("No se pudo consultar rag_vectors directamente: %s", exc)
+            log.error("No se pudieron listar vectores (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Documentos no disponibles") from None
 
     # Fallback al object store si la base de datos no arrojó resultados
     if not docs:
@@ -182,8 +179,8 @@ def list_documents() -> DocumentsResponse:
     )
 
 
-@router.post("/api/v1/ingest/upload", response_model=IngestUploadResponse, tags=["Documentos"])
-async def upload_and_ingest(files: list[UploadFile] = File(...)) -> IngestUploadResponse:
+@router.post("/api/v1/ingest/upload", dependencies=[Depends(require_api_key)], response_model=IngestUploadResponse, tags=["Documentos"])
+async def upload_and_ingest(response: Response, files: list[UploadFile] = File(...)) -> IngestUploadResponse:
     """Recibe archivos del frontend (PDF, Word, Markdown, TXT) y los indexa automáticamente."""
     c = get_container()
     svc = IngestionService(c)
@@ -193,7 +190,7 @@ async def upload_and_ingest(files: list[UploadFile] = File(...)) -> IngestUpload
     total_chunks = 0
 
     for file in files:
-        ext = Path(file.filename).suffix.lower()
+        ext = Path(file.filename or "").suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
             errores.append(
                 {
@@ -206,7 +203,13 @@ async def upload_and_ingest(files: list[UploadFile] = File(...)) -> IngestUpload
         try:
             content = await file.read()
             key = f"{c.settings.docs_prefix}{Path(file.filename).name}"
-            c.objects.put(key, content)
+            await asyncio.to_thread(c.objects.put, key, content)
+            if c.settings.object_provider == "s3":
+                detalles.append(IngestUploadResult(
+                    archivo=key, chunks=0, doc_id=doc_id_for(key), estado="pendiente",
+                ))
+                response.status_code = status.HTTP_202_ACCEPTED
+                continue
 
             loop = asyncio.get_running_loop()
             res = await loop.run_in_executor(None, svc.ingest_key, key)
@@ -221,10 +224,12 @@ async def upload_and_ingest(files: list[UploadFile] = File(...)) -> IngestUpload
                 )
             )
         except Exception as exc:
-            errores.append({"archivo": file.filename, "error": str(exc)})
+            log.error("Fallo de ingesta (%s)", type(exc).__name__)
+            errores.append({"archivo": file.filename, "error": "No se pudo procesar el archivo"})
 
     return IngestUploadResponse(
-        archivos_procesados=len(detalles),
+        archivos_procesados=sum(d.estado == "procesado" for d in detalles),
+        archivos_aceptados=len(detalles),
         total_chunks=total_chunks,
         detalles=detalles,
         errores=errores,
