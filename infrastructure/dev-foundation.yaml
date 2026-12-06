@@ -1,0 +1,191 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Minimal single-AZ RAG development foundation in an existing VPC: isolated
+  private Lambda subnet, public NAT egress, project-scoped S3 gateway endpoint,
+  and retained generated API authentication secret. Existing shared routes,
+  subnets, security groups, RDS, and endpoints are not modified.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: Private Lambda subnet uses one NAT for Cloudflare; S3 uses an owned gateway endpoint.
+    must:
+      - Existing public subnet must belong to VpcId and have an active Internet Gateway route.
+      - AvailabilityZone must match the existing public subnet; this development setup is not highly available.
+      - PrivateSubnetCidr must be unused within the VPC; do not replace or reroute existing subnets.
+      - Lambda security groups must separately permit access to existing RDS and Secrets Manager endpoints.
+      - API key values must never appear in stack outputs or plain parameters.
+    ref:
+      - ../ci_cd_plan.md
+      - ../RDS_FIX.md
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC containing RDS and the public NAT subnet.
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Existing public subnet with an Internet Gateway route; remains unchanged.
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: AZ shared with PublicSubnetId to avoid cross-AZ NAT traffic.
+  PrivateSubnetCidr:
+    Type: String
+    Default: 172.31.48.0/24
+    AllowedPattern: '(?:[0-9]{1,3}\.){3}[0-9]{1,3}/(?:1[6-9]|2[0-8])'
+    Description: Unused IPv4 subnet CIDR inside VpcId; verify availability before creating.
+  DocsBucketName:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
+    Description: Existing project document bucket; endpoint access is restricted to this bucket.
+  AppSecretName:
+    Type: String
+    Default: rag/app
+    AllowedPattern: '[a-zA-Z0-9/_+=.@-]+'
+    Description: Name of a new API authentication secret; no secret value is supplied.
+
+Resources:
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Isolates Lambda egress without changing shared public subnet routing.
+        must:
+          - CIDR must not overlap existing VPC subnets.
+          - No public IPv4 assignment; Internet egress goes through the owned NAT.
+    Properties:
+      VpcId: !Ref VpcId
+      AvailabilityZone: !Ref AvailabilityZone
+      CidrBlock: !Ref PrivateSubnetCidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private"
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Owns all route changes so shared and main VPC routing stay untouched.
+        must:
+          - Associate only with this stack's private subnet.
+    Properties:
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private"
+
+  PrivateSubnetAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  NatElasticIp:
+    Type: AWS::EC2::EIP
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Supplies the public address required by the development NAT.
+        must:
+          - Release with the stack to avoid orphaned public IPv4 charges.
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-nat"
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enables Cloudflare HTTPS egress; one AZ limits development cost.
+        must:
+          - PublicSubnetId must already have a working Internet Gateway route.
+          - A single gateway is a development availability tradeoff, not a multi-AZ design.
+    Properties:
+      AllocationId: !GetAtt NatElasticIp.AllocationId
+      ConnectivityType: public
+      SubnetId: !Ref PublicSubnetId
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-nat"
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes project S3 traffic privately without altering the existing unassociated endpoint.
+        must:
+          - Attach only to this stack's private route table.
+          - Scope endpoint permissions to the project bucket and required document operations.
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:ListBucket
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${DocsBucketName}"
+          - Effect: Allow
+            Principal: "*"
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${DocsBucketName}/*"
+
+  AppApiSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Bootstraps the missing HTTP API key with service-generated randomness.
+        must:
+          - Retain on deletion or replacement so infrastructure rollback does not silently rotate client credentials.
+          - Never output the secret value; distribute it through an authorized secret access workflow.
+    Properties:
+      Name: !Ref AppSecretName
+      Description: RAG HTTP API authentication key; retained independently of development network teardown.
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: api_key
+        PasswordLength: 48
+        ExcludePunctuation: true
+        IncludeSpace: false
+
+Outputs:
+  PrivateSubnetIds:
+    Description: Pass this subnet ID as LambdaSubnetIds in the RAG SAM stack.
+    Value: !Ref PrivateSubnet
+  PrivateRouteTableId:
+    Description: Owned route table used only by the new private subnet.
+    Value: !Ref PrivateRouteTable
+  NatGatewayId:
+    Description: Owned single-AZ development NAT gateway.
+    Value: !Ref NatGateway
+  NatElasticIpAllocationId:
+    Description: Allocation owned by the NAT; deleting the network stack releases it.
+    Value: !GetAtt NatElasticIp.AllocationId
+  S3GatewayEndpointId:
+    Description: Owned gateway endpoint scoped to the document bucket and private route table.
+    Value: !Ref S3GatewayEndpoint
+  AppSecretName:
+    Description: Secret name to pass to the RAG SAM stack; contains no API key value.
+    Value: !Ref AppSecretName
+  AppSecretArn:
+    Description: Retained secret ARN for metadata and permission management; contains no API key value.
+    Value: !Ref AppApiSecret

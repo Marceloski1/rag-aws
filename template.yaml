@@ -9,8 +9,25 @@ Parameters:
 
   RagSecretName:
     Type: String
-    Default: rag/config
-    Description: Secreto unificado con todas las credenciales del sistema
+    Default: rag/cloudflare
+    Description: Secreto Cloudflare con account_id y api_token
+
+  PgSecretName:
+    Type: String
+    Description: Nombre del secreto RDS con username y password (no ARN)
+
+  AppSecretName:
+    Type: String
+    Default: rag/app
+    Description: Secreto de autenticacion HTTP con api_key
+
+  LambdaSecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Security groups con acceso a RDS y salida HTTPS
+
+  LambdaSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subredes privadas con salida a Cloudflare y Secrets Manager
 
   EmbeddingProvider:
     Type: String
@@ -24,8 +41,8 @@ Parameters:
 
   AllowedOrigin:
     Type: String
-    Default: "*"
-    Description: Origen CORS permitido (pon tu dominio en produccion)
+    AllowedPattern: "https?://[^,* ]+"
+    Description: Origen CORS del frontend en produccion
 
   PgHost:
     Type: String
@@ -41,7 +58,8 @@ Parameters:
 
   PgUser:
     Type: String
-    Default: raguser
+    Default: ""
+    Description: Opcional, por defecto usa username del secreto RDS
 
 Globals:
   Function:
@@ -50,6 +68,9 @@ Globals:
     MemorySize: 512
     Timeout: 30
     CodeUri: src/
+    VpcConfig:
+      SecurityGroupIds: !Ref LambdaSecurityGroupIds
+      SubnetIds: !Ref LambdaSubnetIds
     Environment:
       Variables:
         APP_ENV: production
@@ -60,6 +81,10 @@ Globals:
         LLM_PROVIDER: !Ref LlmProvider
         DOCS_BUCKET: !Sub "${Project}-docs-${AWS::AccountId}"
         RAG_SECRET_NAME: !Ref RagSecretName
+        CLOUDFLARE_SECRET_NAME: !Ref RagSecretName
+        PG_SECRET_NAME: !Ref PgSecretName
+        APP_SECRET_NAME: !Ref AppSecretName
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
         INDEX_PREFIX: docs
         LOG_LEVEL: INFO
         PG_HOST: !Ref PgHost
@@ -95,6 +120,12 @@ Resources:
           - Effect: Allow
             Action: [secretsmanager:GetSecretValue]
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${RagSecretName}*"
+          - Effect: Allow
+            Action: [secretsmanager:GetSecretValue]
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${PgSecretName}*"
+          - Effect: Allow
+            Action: [secretsmanager:GetSecretValue]
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppSecretName}*"
           - Effect: Allow
             Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
             Resource: !Sub "arn:aws:s3:::${Project}-docs-${AWS::AccountId}/*"
@@ -135,6 +166,16 @@ Resources:
                     Value: docs/
 
   # ─── Lambda: Reindexado manual ───────────────────────────────────────────────
+  DiagnoseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Project}-diagnose"
+      Handler: rag.handlers.diagnose.handler
+      Timeout: 60
+      MemorySize: 512
+      Policies:
+        - !Ref BasePolicy
+
   ReindexFunction:
     Type: AWS::Serverless::Function
     Properties:

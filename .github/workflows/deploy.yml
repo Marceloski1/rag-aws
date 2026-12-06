@@ -1,0 +1,131 @@
+name: Deploy RAG a AWS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  configuration:
+    name: Configuration preflight
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    uses: ./.github/workflows/check-env.yml
+    with:
+      require_deployment_settings: ${{ github.event_name == 'push' }}
+    secrets: inherit
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: rag-ci-only
+          POSTGRES_DB: rag_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d rag_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RAG_TEST_PG_DSN: postgresql://postgres:rag-ci-only@localhost:5432/rag_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: uv sync --frozen --all-groups
+
+      - name: Ejecutar tests
+        run: uv run --frozen pytest
+
+      - name: Verificar requirements de Lambda contra el lock
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt --output-file src/requirements.txt
+          git diff --exit-code -- src/requirements.txt
+
+  deploy:
+    name: Deploy a AWS
+    needs: [test, configuration]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: uv sync --frozen
+
+      - name: Configurar credenciales AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Instalar SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Habilitar build ARM64 en el runner
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Validar infraestructura
+        run: sam validate --lint
+
+      - name: Build
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt --output-file src/requirements.txt
+          sam build --use-container
+
+      - name: Deploy
+        env:
+          SAM_STACK_NAME: ${{ secrets.SAM_STACK_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          PG_HOST: ${{ secrets.PG_HOST }}
+          PG_DATABASE: ${{ secrets.PG_DATABASE }}
+          PG_USER: ${{ secrets.PG_USER }}
+          PG_SECRET_NAME: ${{ vars.PG_SECRET_NAME || secrets.PG_SECRET_NAME }}
+          APP_SECRET_NAME: ${{ vars.APP_SECRET_NAME || secrets.APP_SECRET_NAME }}
+          CLOUDFLARE_SECRET_NAME: ${{ vars.CLOUDFLARE_SECRET_NAME || secrets.CLOUDFLARE_SECRET_NAME }}
+          LAMBDA_SUBNET_IDS: ${{ vars.LAMBDA_SUBNET_IDS || secrets.LAMBDA_SUBNET_IDS }}
+          LAMBDA_SECURITY_GROUP_IDS: ${{ vars.LAMBDA_SECURITY_GROUP_IDS || secrets.LAMBDA_SECURITY_GROUP_IDS }}
+          ALLOWED_ORIGIN: ${{ vars.ALLOWED_ORIGIN || secrets.ALLOWED_ORIGIN }}
+        run: |
+          set -euo pipefail
+          python scripts/check_deploy_config.py --mode all
+          sam deploy \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --stack-name "$SAM_STACK_NAME" \
+            --region "$AWS_REGION" \
+            --capabilities CAPABILITY_IAM \
+            --parameter-overrides \
+              "PgHost=$PG_HOST" \
+              "PgDatabase=$PG_DATABASE" \
+              "PgUser=$PG_USER" \
+              "PgSecretName=$PG_SECRET_NAME" \
+              "AppSecretName=$APP_SECRET_NAME" \
+              "RagSecretName=$CLOUDFLARE_SECRET_NAME" \
+              "LambdaSubnetIds=$LAMBDA_SUBNET_IDS" \
+              "LambdaSecurityGroupIds=$LAMBDA_SECURITY_GROUP_IDS" \
+              "AllowedOrigin=$ALLOWED_ORIGIN"
