@@ -8,8 +8,9 @@ import urllib.request
 from pathlib import Path
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, Security, UploadFile, status
 from fastapi.responses import StreamingResponse
+from fastapi.security import APIKeyHeader
 
 from rag.api.schemas import (
     DocumentsResponse,
@@ -27,9 +28,18 @@ from rag.services.query import QueryService
 
 log = logging.getLogger("rag.api")
 router = APIRouter()
+api_key_header = APIKeyHeader(
+    name="x-api-key",
+    scheme_name="RagApiKey",
+    description=(
+        "Introduce la clave de la API una vez en Authorize. Swagger la envía en x-api-key "
+        "y el navegador la recuerda al actualizar hasta pulsar Logout."
+    ),
+    auto_error=False,
+)
 
 
-def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+def require_api_key(x_api_key: str | None = Security(api_key_header)) -> None:
     try:
         c = get_container()
         secret_name = c.settings.get("APP_SECRET_NAME")

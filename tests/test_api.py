@@ -41,6 +41,42 @@ def test_health():
     assert "llm_studio" in data
 
 
+def test_openapi_defines_api_key_authorization_for_swagger():
+    schema = client.get("/openapi.json").json()
+    scheme = schema.get("components", {}).get("securitySchemes", {}).get("RagApiKey", {})
+    assert scheme.get("type") == "apiKey"
+    assert scheme.get("in") == "header"
+    assert scheme.get("name") == "x-api-key"
+
+
+@pytest.mark.parametrize("path,method", [
+    ("/api/v1/query", "post"),
+    ("/api/v1/query/stream", "post"),
+    ("/api/v1/documents", "get"),
+    ("/api/v1/ingest/upload", "post"),
+])
+def test_private_operations_use_swagger_authorization_without_repeated_header(path, method):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"][path][method]
+    assert operation.get("security") == [{"RagApiKey": []}]
+    assert not any(
+        parameter.get("in") == "header" and parameter.get("name", "").lower() == "x-api-key"
+        for parameter in operation.get("parameters", [])
+    )
+
+
+def test_health_remains_public_in_openapi():
+    schema = client.get("/openapi.json").json()
+    assert not schema.get("security")
+    assert not schema["paths"]["/health"]["get"].get("security")
+
+
+def test_swagger_ui_preserves_authorization_across_refresh():
+    response = client.get("/docs")
+    assert response.status_code == 200
+    assert '"persistAuthorization": true' in response.text
+
+
 def test_query_api(setup_fake_container):
     c = setup_fake_container
     c.objects.put("docs/test.txt", ("Información importante sobre la política de reembolsos. " * 10).encode())
