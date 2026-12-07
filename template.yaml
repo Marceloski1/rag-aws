@@ -42,6 +42,12 @@ Parameters:
     Default: cloudflare
     AllowedValues: [cloudflare, bedrock]
 
+  CfLlmModel:
+    Type: String
+    Default: "@cf/google/gemma-4-26b-a4b-it"
+    MinLength: 1
+    Description: Modelo Workers AI; permite mantener un modelo anterior mediante override
+
   AllowedOrigin:
     Type: String
     Default: ""
@@ -87,6 +93,8 @@ Globals:
         VECTOR_PROVIDER: pgvector
         EMBEDDING_PROVIDER: !Ref EmbeddingProvider
         LLM_PROVIDER: !Ref LlmProvider
+        # Explicit model selection; Gemma reasoning is disabled by the provider.
+        CF_LLM_MODEL: !Ref CfLlmModel
         DOCS_BUCKET: !Sub "${Project}-docs-${AWS::AccountId}"
         RAG_SECRET_NAME: !Ref RagSecretName
         CLOUDFLARE_SECRET_NAME: !Ref RagSecretName
