@@ -74,6 +74,63 @@ def test_upload_and_ingest(setup_fake_container):
     assert data["total_chunks"] >= 1
 
 
+def test_upload_openapi_exposes_required_multiple_binary_files():
+    schema = client.get("/openapi.json").json()
+    request = schema["paths"]["/api/v1/ingest/upload"]["post"]["requestBody"]
+    assert request["required"] is True
+    body = request["content"]["multipart/form-data"]["schema"]
+    while "$ref" in body:
+        reference = body["$ref"]
+        body = schema
+        for key in reference.removeprefix("#/").split("/"):
+            body = body[key]
+    assert "files" in body["required"]
+    files = body["properties"]["files"]
+    assert files["type"] == "array"
+    assert files["items"]["type"] == "string"
+    assert files["items"].get("format") == "binary"
+    assert files["items"]["contentMediaType"] == "application/octet-stream"
+
+
+def test_upload_accepts_and_indexes_two_real_pdf_files(setup_fake_container):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    def pdf_with_text(text):
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({
+                NameObject("/F1"): DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }),
+            }),
+        })
+        content = DecodedStreamObject()
+        content.set_data(f"BT /F1 12 Tf 50 700 Td ({text}) Tj ET".encode("ascii"))
+        page.replace_contents(content)
+        output = io.BytesIO()
+        writer.write(output)
+        return output.getvalue()
+
+    first = pdf_with_text("Manual uno: garantia de doce meses.")
+    second = pdf_with_text("Manual dos: reembolso durante treinta dias.")
+    response = client.post("/api/v1/ingest/upload", files=[
+        ("files", ("manual_uno.pdf", first, "application/pdf")),
+        ("files", ("manual_dos.pdf", second, "application/pdf")),
+    ])
+    assert response.status_code == 200
+    data = response.json()
+    assert data["errores"] == []
+    assert data["archivos_aceptados"] == data["archivos_procesados"] == 2
+    assert {item["archivo"] for item in data["detalles"]} == {"docs/manual_uno.pdf", "docs/manual_dos.pdf"}
+    assert all(item["chunks"] >= 1 for item in data["detalles"])
+    assert setup_fake_container.objects.get("docs/manual_uno.pdf") == first
+    assert setup_fake_container.objects.get("docs/manual_dos.pdf") == second
+
+
 def test_list_documents(setup_fake_container):
     c = setup_fake_container
     c.objects.put("docs/doc1.txt", b"Texto de prueba")

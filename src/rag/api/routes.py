@@ -180,7 +180,15 @@ def list_documents() -> DocumentsResponse:
 
 
 @router.post("/api/v1/ingest/upload", dependencies=[Depends(require_api_key)], response_model=IngestUploadResponse, tags=["Documentos"])
-async def upload_and_ingest(response: Response, files: list[UploadFile] = File(...)) -> IngestUploadResponse:
+async def upload_and_ingest(
+    response: Response,
+    files: list[UploadFile] = File(
+        ...,
+        json_schema_extra={
+            "items": {"type": "string", "format": "binary", "contentMediaType": "application/octet-stream"},
+        },
+    ),
+) -> IngestUploadResponse:
     """Recibe archivos del frontend (PDF, Word, Markdown, TXT) y los indexa automáticamente."""
     c = get_container()
     svc = IngestionService(c)
