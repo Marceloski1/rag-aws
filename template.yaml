@@ -1,6 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: RAG hibrido - IA en Cloudflare o Bedrock, vectores en pgvector (RDS)
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
 
 Parameters:
   Project:
@@ -27,7 +30,7 @@ Parameters:
 
   LambdaSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
-    Description: Subredes privadas con salida a Cloudflare y Secrets Manager
+    Description: Subredes dual-stack con salida IPv6 HTTPS a Cloudflare y acceso a S3 y Secrets Manager
 
   EmbeddingProvider:
     Type: String
@@ -73,6 +76,7 @@ Globals:
     Timeout: 30
     CodeUri: src/
     VpcConfig:
+      Ipv6AllowedForDualStack: true
       SecurityGroupIds: !Ref LambdaSecurityGroupIds
       SubnetIds: !Ref LambdaSubnetIds
     Environment:

@@ -134,3 +134,58 @@ jobs:
               "LambdaSubnetIds=$LAMBDA_SUBNET_IDS" \
               "LambdaSecurityGroupIds=$LAMBDA_SECURITY_GROUP_IDS" \
               "$allowed_origin_override"
+
+      - name: Comprobar salud del despliegue
+        env:
+          SAM_STACK_NAME: ${{ secrets.SAM_STACK_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          try:
+              result = subprocess.run(
+                  ["aws", "cloudformation", "describe-stacks", "--stack-name",
+                   os.environ["SAM_STACK_NAME"], "--region", os.environ["AWS_REGION"],
+                   "--query", "Stacks[0].Outputs", "--output", "json", "--no-cli-pager"],
+                  capture_output=True, timeout=30, check=True,
+              )
+              outputs = json.loads(result.stdout)
+              api_url = next(o["OutputValue"] for o in outputs if o["OutputKey"] == "ApiUrl")
+              parsed = urllib.parse.urlsplit(api_url)
+              if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                  raise ValueError("Invalid endpoint")
+          except Exception:
+              raise SystemExit("No se pudo resolver el endpoint de salud del stack") from None
+
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(api_url.rstrip("/") + "/health", timeout=10) as response:
+                      payload = json.loads(response.read(65536))
+                      healthy = (response.status == 200 and isinstance(payload, dict)
+                                 and payload.get("status") == "ok"
+                                 and payload.get("postgres") == "conectado")
+                  if healthy:
+                      print("Health correcto: HTTP 200, servicio ok y PostgreSQL conectado")
+                      break
+                  reason = "servicio o PostgreSQL no disponible"
+              except urllib.error.HTTPError as error:
+                  reason = f"HTTP {error.code}"
+              except (urllib.error.URLError, TimeoutError, OSError):
+                  reason = "conexion o timeout"
+              except (ValueError, TypeError):
+                  reason = "respuesta JSON invalida"
+              except Exception:
+                  reason = "respuesta inesperada"
+              print(f"Health intento {attempt + 1}/3: {reason}")
+              if attempt < 2:
+                  time.sleep(5)
+          else:
+              raise SystemExit("El despliegue no supera la comprobacion de salud")
+          PY
