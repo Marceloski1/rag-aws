@@ -118,7 +118,7 @@ jobs:
             allowed_origin_override='AllowedOrigin=""'
           fi
           sam deploy \
-            --resolve-s3 \
+            --s3-bucket aws-sam-cli-managed-default-samclisourcebucket-yaq7ocpixdkv \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
             --stack-name "$SAM_STACK_NAME" \
