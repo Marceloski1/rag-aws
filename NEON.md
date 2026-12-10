@@ -13,6 +13,17 @@ fallará por timeout aunque host y credenciales sean correctos. Ya no hace falta
 ningún grupo de seguridad ni endpoint VPC para la base de datos; S3 y Secrets
 Manager siguen accesibles por sus endpoints públicos.
 
+Ojo con el detalle que mordió en producción (2026-12-10): las ENI de Lambda no
+reciben IP pública, así que una subred pública sin NAT **no** da salida IPv4 a
+internet. La salida real de estas Lambda es IPv6 (dual-stack + `::/0` hacia el
+egress-only IGW), lo que exige tres cosas a la vez: CIDR IPv6 asociado a cada
+subred de Lambda (`aws ec2 modify-subnet-attribute --assign-ipv6-address-on-creation`,
+que auto-asigna un `/64` del `/56` del VPC), la ruta `::/0` en la tabla de rutas
+y regla de egress del SG para el puerto `5432` hacia `::/0` (además del 443 ya
+existente). Sin cualquiera de las tres, `rag-diagnose` devuelve `TCP_ERROR` con
+timeouts de 5 s por dirección aunque DNS, ruta IPv4 y credenciales sean
+correctos. Alternativa equivalente: NAT Gateway y salida IPv4.
+
 ## Pasos
 
 1. Crear proyecto y base en Neon (por defecto `neondb`). En el editor SQL o al

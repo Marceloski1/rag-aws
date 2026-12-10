@@ -166,7 +166,7 @@ jobs:
 
           for attempt in range(3):
               try:
-                  with urllib.request.urlopen(api_url.rstrip("/") + "/health", timeout=10) as response:
+                  with urllib.request.urlopen(api_url.rstrip("/") + "/health", timeout=30) as response:
                       payload = json.loads(response.read(65536))
                       healthy = (response.status == 200 and isinstance(payload, dict)
                                  and payload.get("status") == "ok"
