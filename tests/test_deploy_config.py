@@ -13,14 +13,14 @@ def baseline():
     return {
         "AWS_ACCESS_KEY_ID": "AKIA" + "A" * 16,
         "AWS_SECRET_ACCESS_KEY": "synthetic-secret-never-print",
-        "AWS_REGION": "us-east-2", "PG_HOST": "rag-db.example.rds.amazonaws.com",
+        "AWS_REGION": "us-east-2", "PG_HOST": "ep-example.us-east-2.aws.neon.tech",
         "PG_DATABASE": "rag", "PG_USER": "rag_user", "SAM_STACK_NAME": "rag-hibrido",
     }
 
 
 def deployment():
     return {
-        "PG_SECRET_NAME": "rds!db-example", "APP_SECRET_NAME": "rag/app",
+        "PG_SECRET_NAME": "rag/neon", "APP_SECRET_NAME": "rag/app",
         "CLOUDFLARE_SECRET_NAME": "rag/cloudflare", "LAMBDA_SUBNET_IDS": "subnet-0123456789abcdef0",
         "LAMBDA_SECURITY_GROUP_IDS": "sg-0123456789abcdef0", "ALLOWED_ORIGIN": "https://frontend.example",
     }
@@ -37,7 +37,7 @@ def test_whitespace_values_are_missing(value):
 
 
 @pytest.mark.parametrize("name,value", [
-    ("PG_HOST", "localhost"), ("PG_HOST", "https://db.example.com"),
+    ("PG_HOST", "localhost"), ("PG_HOST", "rag-db.example.rds.amazonaws.com"), ("PG_HOST", "https://db.example.com"),
     ("PG_HOST", "127.0.0.1"), ("PG_HOST", "db.example.com password=hidden"),
     ("PG_DATABASE", "bad\nname"), ("PG_USER", "bad\x00name"),
     ("AWS_REGION", "not a region"), ("SAM_STACK_NAME", "invalid_stack"),
@@ -102,56 +102,41 @@ def test_additional_config_rejects_invalid_origin_and_network_ids(name, value):
     assert validate_deployment(env)[name] == "invalid"
 
 
-def fake_aws(*, stack_exists=True, host_matches=True, authenticated=True):
+def fake_aws(*, stack_exists=True, authenticated=True):
     def run(command, **kwargs):
         # Only this read-only API surface is permitted by the preflight.
-        service = next((name for name in ["sts", "cloudformation", "rds"] if name in command), None)
+        service = next((name for name in ["sts", "cloudformation"] if name in command), None)
         operation = command[command.index(service) + 1]
-        allowed = {"sts": "get-caller-identity", "cloudformation": "describe-stacks", "rds": "describe-db-instances"}
+        allowed = {"sts": "get-caller-identity", "cloudformation": "describe-stacks"}
         assert operation == allowed[service]
         assert kwargs["capture_output"] is True
         if service == "sts":
             data = {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:role/test"}
             ok = authenticated
-        elif service == "cloudformation":
+        else:
             data = {"Stacks": [{"StackName": "rag-hibrido", "StackStatus": "UPDATE_COMPLETE"}]}
             ok = stack_exists
-        else:
-            data = {"DBInstances": [{"Endpoint": {"Address": "rag-db.example.rds.amazonaws.com" if host_matches else "another.example.com"}, "MasterUsername": "postgres"}]}
-            ok = True
         return subprocess.CompletedProcess(command, 0 if ok else 1, json.dumps(data), "raw-error-must-not-print")
     return run
 
 
-def test_online_checks_auth_target_and_rds_metadata_without_claiming_sql_connectivity():
+def test_online_checks_auth_and_target_without_claiming_sql_connectivity():
     result = check_aws_target(baseline(), runner=fake_aws())
     assert result["AWS_STS"] == "ok"
     assert result["SAM_STACK_TARGET"] == "ok"
-    assert result["PG_HOST_RDS_METADATA"] == "ok"
     assert result["PG_DATABASE_SQL"] == "not_verified"
     assert result["PG_USER_SQL"] == "not_verified"
 
 
-def test_online_checks_reject_wrong_database_target_and_missing_stack():
-    result = check_aws_target(baseline(), runner=fake_aws(stack_exists=False, host_matches=False))
+def test_online_checks_reject_missing_stack():
+    result = check_aws_target(baseline(), runner=fake_aws(stack_exists=False))
     assert result["SAM_STACK_TARGET"] == "failed"
-    assert result["PG_HOST_RDS_METADATA"] == "not_found"
 
 
 def test_authentication_failure_skips_other_aws_checks():
     result = check_aws_target(baseline(), runner=fake_aws(authenticated=False))
     assert result["AWS_STS"] == "failed"
     assert result["SAM_STACK_TARGET"] == "skipped"
-
-
-def test_malformed_database_endpoint_fails_without_traceback():
-    regular = fake_aws()
-    def malformed(command, **kwargs):
-        if "rds" in command:
-            return subprocess.CompletedProcess(command, 0, '{"DBInstances":[{"Endpoint":null}]}', "")
-        return regular(command, **kwargs)
-    result = check_aws_target(baseline(), runner=malformed)
-    assert result["PG_HOST_RDS_METADATA"] == "invalid_response"
 
 
 @pytest.mark.parametrize("error_code,status", [
@@ -162,34 +147,23 @@ def test_malformed_database_endpoint_fails_without_traceback():
     ("InvalidClientTokenId", "credentials_invalid"),
     ("UntrustedSecretMarker", "failed"),
 ])
-def test_rds_cli_errors_have_safe_distinct_statuses(error_code, status, capsys):
-    regular = fake_aws()
+def test_aws_cli_errors_have_safe_distinct_statuses(error_code, status, capsys):
     def denied(command, **kwargs):
-        if "rds" in command:
-            error = f"An error occurred ({error_code}) when calling the DescribeDBInstances operation: secret-never-print"
-            return subprocess.CompletedProcess(command, 254, "", error)
-        return regular(command, **kwargs)
+        error = f"An error occurred ({error_code}) when calling the GetCallerIdentity operation: secret-never-print"
+        return subprocess.CompletedProcess(command, 254, "", error)
     result = check_aws_target(baseline(), runner=denied)
-    assert result["PG_HOST_RDS_METADATA"] == status
+    assert result["AWS_STS"] == status
     assert main(["--mode", "baseline", "--aws"], env=baseline(), runner=denied) == 1
     captured = capsys.readouterr()
     assert "secret-never-print" not in captured.out + captured.err
     assert "UntrustedSecretMarker" not in captured.out + captured.err
 
 
-def test_successful_rds_response_with_no_matching_host_is_failure_not_permission_denial(capsys):
-    assert main(["--mode", "baseline", "--aws"], env=baseline(), runner=fake_aws(host_matches=False)) == 1
-    assert "PG_HOST_RDS_METADATA: not_found" in capsys.readouterr().out
-
-
-def test_invalid_rds_json_has_distinct_status_and_does_not_echo_contents():
-    regular = fake_aws()
+def test_invalid_sts_json_has_distinct_status_and_does_not_echo_contents():
     def malformed(command, **kwargs):
-        if "rds" in command:
-            return subprocess.CompletedProcess(command, 0, "secret-invalid-json-never-print", "")
-        return regular(command, **kwargs)
+        return subprocess.CompletedProcess(command, 0, "secret-invalid-json-never-print", "")
     result = check_aws_target(baseline(), runner=malformed)
-    assert result["PG_HOST_RDS_METADATA"] == "invalid_response"
+    assert result["AWS_STS"] == "invalid_response"
 
 
 def test_cli_never_prints_values_or_exception_messages(capsys):

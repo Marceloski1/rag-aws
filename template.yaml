@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: RAG hibrido - IA en Cloudflare o Bedrock, vectores en pgvector (RDS)
+Description: RAG hibrido - IA en Cloudflare o Bedrock, vectores en pgvector (Neon)
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
@@ -17,7 +17,7 @@ Parameters:
 
   PgSecretName:
     Type: String
-    Description: Nombre del secreto RDS con username y password (no ARN)
+    Description: Nombre del secreto Neon con database_url, o username y password (no ARN)
 
   AppSecretName:
     Type: String
@@ -26,7 +26,7 @@ Parameters:
 
   LambdaSecurityGroupIds:
     Type: List<AWS::EC2::SecurityGroup::Id>
-    Description: Security groups con acceso a RDS y salida HTTPS
+    Description: Security groups con salida HTTPS a Neon, Cloudflare, S3 y Secrets Manager
 
   LambdaSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
@@ -56,7 +56,8 @@ Parameters:
 
   PgHost:
     Type: String
-    Description: Endpoint de RDS PostgreSQL
+    Default: ""
+    Description: Host de Neon, ej. ep-xxx.aws.neon.tech; vacio si el secreto usa database_url
 
   PgPort:
     Type: String
@@ -64,12 +65,12 @@ Parameters:
 
   PgDatabase:
     Type: String
-    Default: rag
+    Default: neondb
 
   PgUser:
     Type: String
     Default: ""
-    Description: Opcional, por defecto usa username del secreto RDS
+    Description: Opcional, por defecto usa el usuario de la database_url o del secreto Neon
 
 Conditions:
   HasAllowedOrigin: !Not [!Equals [!Ref AllowedOrigin, ""]]

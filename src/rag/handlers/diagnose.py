@@ -16,12 +16,17 @@ def handler(event, context):
     out: dict = {}
     store = None
     try:
-        host = settings.require("PG_HOST")
-        port = int(settings.get("PG_PORT", "5432"))
+        secrets = registry.create("secrets", settings.secrets_provider, settings)
+        store = PgVectorStore.from_settings(settings, secrets)
+        host, port = store.host, store.port
         out.update(host=host, port=port)
+    except Exception as exc:
+        log.error("Database diagnostic configuration failed (%s)", type(exc).__name__)
+        return {**out, "status": "DNS_ERROR"}
+    try:
         out["dns"] = sorted({a[4][0] for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
     except Exception as exc:
-        log.error("Database diagnostic configuration/DNS failed (%s)", type(exc).__name__)
+        log.error("Database diagnostic DNS failed (%s)", type(exc).__name__)
         return {**out, "status": "DNS_ERROR"}
     try:
         with socket.create_connection((host, port), timeout=5):
@@ -30,8 +35,6 @@ def handler(event, context):
         log.error("Database TCP connection failed (%s)", type(exc).__name__)
         return {**out, "status": "TCP_ERROR"}
     try:
-        secrets = registry.create("secrets", settings.secrets_provider, settings)
-        store = PgVectorStore.from_settings(settings, secrets)
         store.check_health()
         return {**out, "status": "AUTH_OK", "database": store.dbname}
     except Exception as exc:

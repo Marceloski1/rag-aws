@@ -153,11 +153,11 @@ def test_registry_creates_pgvector():
 
 def test_pgvector_uses_configured_secret_username_and_password():
     secrets = MagicMock()
-    secrets.get_json.return_value = {"username": "rds_owner", "password": "secret-password"}
+    secrets.get_json.return_value = {"username": "neon_owner", "password": "secret-password"}
     store = PgVectorStore.from_settings(Settings.from_env({
-        "APP_ENV": "production", "PG_HOST": "db.example.com", "PG_SECRET_NAME": "rag/database",
+        "APP_ENV": "production", "PG_HOST": "ep-example.aws.neon.tech", "PG_SECRET_NAME": "rag/neon",
     }), secrets)
-    assert store.user == "rds_owner"
+    assert store.user == "neon_owner"
     assert store.password == "secret-password"
     assert store.sslmode == "require"
 
@@ -176,6 +176,37 @@ def test_pgvector_secret_failure_is_not_silently_replaced_by_default_password():
     with pytest.raises(ConfigError) as exc:
         PgVectorStore.from_settings(Settings.from_env({"PG_SECRET_NAME": "rag/database"}), secrets)
     assert "do-not-expose" not in str(exc.value)
+
+
+def test_pgvector_from_database_url_env():
+    store = PgVectorStore.from_settings(Settings.from_env({
+        "APP_ENV": "production",
+        "DATABASE_URL": "postgresql://neondb_owner:s3cret@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require",
+    }))
+    assert store.host == "ep-example.us-east-2.aws.neon.tech"
+    assert store.dbname == "neondb"
+    assert store.user == "neondb_owner"
+    assert store.password == "s3cret"
+    assert store.sslmode == "require"
+
+
+def test_pgvector_from_secret_database_url():
+    secrets = MagicMock()
+    secrets.get_json.return_value = {
+        "database_url": "postgresql://neondb_owner:s3cret@ep-example.aws.neon.tech/neondb?sslmode=require",
+    }
+    store = PgVectorStore.from_settings(Settings.from_env({
+        "APP_ENV": "production", "PG_SECRET_NAME": "rag/neon",
+    }), secrets)
+    assert store.host == "ep-example.aws.neon.tech"
+    assert store.dbname == "neondb"
+    assert store.user == "neondb_owner"
+
+
+def test_pgvector_invalid_database_url_is_rejected_without_leaking_it():
+    with pytest.raises(ConfigError) as exc:
+        PgVectorStore.from_settings(Settings.from_env({"DATABASE_URL": "postgresql://u:p@h/db?bad=="}))
+    assert "p@h" not in str(exc.value)
 
 
 def test_pgvector_production_requires_credentials():

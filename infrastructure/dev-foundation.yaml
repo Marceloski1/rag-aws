@@ -3,7 +3,8 @@ Description: >-
   Minimal single-AZ RAG development foundation in an existing VPC: isolated
   private Lambda subnet, public NAT egress, project-scoped S3 gateway endpoint,
   and optional retained API authentication secret (existing secret reused by default). Existing shared routes,
-  subnets, security groups, RDS, and endpoints are not modified.
+  subnets, security groups, and endpoints are not modified. Neon is a public PostgreSQL endpoint reached
+  through NAT egress; it does not replace any VPC database.
 
 Metadata:
   AWSToolsMetrics:
@@ -14,16 +15,16 @@ Metadata:
       - Existing public subnet must belong to VpcId and have an active Internet Gateway route.
       - AvailabilityZone must match the existing public subnet; this development setup is not highly available.
       - PrivateSubnetCidr must be unused within the VPC; do not replace or reroute existing subnets.
-      - Lambda security groups must separately permit access to existing RDS and Secrets Manager endpoints.
+      - Lambda security groups must separately permit HTTPS egress to Neon and Secrets Manager endpoints.
       - API key values must never appear in stack outputs or plain parameters.
     ref:
       - ../ci_cd_plan.md
-      - ../RDS_FIX.md
+      - ../NEON.md
 
 Parameters:
   VpcId:
     Type: AWS::EC2::VPC::Id
-    Description: Existing VPC containing RDS and the public NAT subnet.
+    Description: Existing VPC containing the public NAT subnet.
   PublicSubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: Existing public subnet with an Internet Gateway route; remains unchanged.

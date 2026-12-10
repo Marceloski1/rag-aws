@@ -1,7 +1,7 @@
 """Validate CI inputs without loading .env files or printing configuration values.
 
-The optional AWS checks call only STS and describe APIs. They do not test SQL
-connectivity to private RDS, read secret values, or provision resources.
+The optional AWS checks call only STS and stack describe APIs. They do not test SQL
+connectivity to Neon, read secret values, or provision resources.
 """
 from __future__ import annotations
 
@@ -42,6 +42,10 @@ def _hostname(value: str) -> bool:
     ) and not value.lower().endswith(".localhost")
 
 
+def _neon_hostname(value: str) -> bool:
+    return _hostname(value) and value.lower().endswith(".neon.tech")
+
+
 def _pg_identifier(value: str) -> bool:
     # PostgreSQL quoted names can include Unicode, spaces, hyphens and '@'.
     # Accept them without claiming that the database/user actually exists.
@@ -55,7 +59,7 @@ def validate_baseline(env: Mapping[str, str]) -> dict[str, str]:
         "AWS_ACCESS_KEY_ID": lambda value: bool(re.fullmatch(r"(?:AKIA|ASIA)[A-Z0-9]{16}", value)),
         "AWS_SECRET_ACCESS_KEY": lambda value: all(char.isprintable() and not char.isspace() for char in value),
         "AWS_REGION": lambda value: bool(re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d+", value)),
-        "PG_HOST": _hostname,
+        "PG_HOST": _neon_hostname,
         "PG_DATABASE": _pg_identifier,
         "PG_USER": _pg_identifier,
         "SAM_STACK_NAME": lambda value: bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,127}", value)),
@@ -105,7 +109,7 @@ def validate_deployment(env: Mapping[str, str]) -> dict[str, str]:
 
 def check_aws_target(env: Mapping[str, str], *, runner=subprocess.run) -> dict[str, str]:
     result = {
-        "AWS_STS": "skipped", "SAM_STACK_TARGET": "skipped", "PG_HOST_RDS_METADATA": "skipped",
+        "AWS_STS": "skipped", "SAM_STACK_TARGET": "skipped",
         "PG_DATABASE_SQL": "not_verified", "PG_USER_SQL": "not_verified",
     }
     if any(status != "ok" for status in validate_baseline(env).values()):
@@ -151,26 +155,6 @@ def check_aws_target(env: Mapping[str, str], *, runner=subprocess.run) -> dict[s
             result["SAM_STACK_TARGET"] = "invalid_response"
         else:
             result["SAM_STACK_TARGET"] = "ok" if any(row.get("StackName") == env["SAM_STACK_NAME"] for row in rows) else "not_found"
-    databases, database_status = read(["rds", "describe-db-instances", "--query", "{DBInstances:DBInstances[].{Endpoint:Endpoint}}"])
-    result["PG_HOST_RDS_METADATA"] = database_status
-    if database_status == "ok":
-        rows = databases.get("DBInstances") if isinstance(databases, dict) else None
-        if not isinstance(rows, list):
-            result["PG_HOST_RDS_METADATA"] = "invalid_response"
-        else:
-            addresses = []
-            malformed = False
-            for row in rows:
-                endpoint = row.get("Endpoint") if isinstance(row, dict) else None
-                address = endpoint.get("Address") if isinstance(endpoint, dict) else None
-                if not isinstance(address, str) or not address:
-                    malformed = True
-                else:
-                    addresses.append(address.lower())
-            if env["PG_HOST"].lower() in addresses:
-                result["PG_HOST_RDS_METADATA"] = "ok"
-            else:
-                result["PG_HOST_RDS_METADATA"] = "invalid_response" if malformed else "not_found"
     return result
 
 

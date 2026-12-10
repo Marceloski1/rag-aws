@@ -21,5 +21,17 @@ class SecretsManagerSecrets(SecretsProvider):
     def get_json(self, name: str) -> dict[str, Any]:
         if name not in self._cache:
             value = self._client.get_secret_value(SecretId=name)["SecretString"]
-            self._cache[name] = json.loads(value)
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                parsed = value
+            if isinstance(parsed, str):
+                text = parsed.strip()
+                if text.lower().startswith("database_url="):
+                    text = text.split("=", 1)[1].strip()
+                self._cache[name] = {"database_url": text}
+            elif isinstance(parsed, dict):
+                self._cache[name] = parsed
+            else:
+                raise ValueError("El secreto no contiene un objeto JSON")
         return self._cache[name]

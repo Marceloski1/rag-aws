@@ -43,6 +43,11 @@ class PgVectorStore(VectorStore):
         production = settings.app_env.lower() != "development"
         password = settings.get("PG_PASSWORD")
         user = settings.get("PG_USER")
+        host = settings.get("PG_HOST")
+        dbname = settings.get("PG_DATABASE")
+        port = settings.get("PG_PORT")
+        sslmode = settings.get("PG_SSLMODE")
+        database_url = settings.get("DATABASE_URL")
         secret_name = settings.get("PG_SECRET_NAME")
         if secret_name:
             if secrets is None:
@@ -51,20 +56,40 @@ class PgVectorStore(VectorStore):
                 creds = secrets.get_json(secret_name)
             except Exception:
                 raise ConfigError("No se pudo leer el secreto de PostgreSQL") from None
-            password = creds.get("password") or creds.get("PG_PASSWORD") or creds.get("pg_password")
-            user = user or creds.get("username") or creds.get("pg_user")
-            if not isinstance(password, str) or not password:
-                raise ConfigError("El secreto de PostgreSQL no contiene password")
+            database_url = (
+                creds.get("database_url") or creds.get("DATABASE_URL") or creds.get("url")
+                or creds.get("connection_string") or database_url
+            )
+            password = creds.get("password") or creds.get("PG_PASSWORD") or creds.get("pg_password") or password
+            user = user or creds.get("username") or creds.get("pg_user") or creds.get("user")
+            host = host or creds.get("host")
+            dbname = dbname or creds.get("dbname") or creds.get("database")
+            port = port or creds.get("port")
+            if not database_url and (not isinstance(password, str) or not password):
+                raise ConfigError("El secreto de PostgreSQL no contiene password ni database_url")
+        if database_url:
+            try:
+                from psycopg.conninfo import conninfo_to_dict
+
+                parsed = conninfo_to_dict(database_url)
+            except Exception:
+                raise ConfigError("DATABASE_URL de PostgreSQL no es válida") from None
+            host = parsed.get("host") or host
+            dbname = parsed.get("dbname") or dbname
+            port = parsed.get("port") or port
+            user = parsed.get("user") or user
+            password = parsed.get("password") or password
+            sslmode = parsed.get("sslmode") or sslmode
         if production and (not password or not user):
             raise ConfigError("Configura las credenciales de PostgreSQL mediante PG_SECRET_NAME o PG_USER/PG_PASSWORD")
 
         return cls(
-            host=settings.require("PG_HOST") if production else settings.get("PG_HOST", "localhost"),
-            port=int(settings.get("PG_PORT", "5432") or "5432"),
-            dbname=settings.get("PG_DATABASE", "rag") or "rag",
+            host=host if host else (settings.require("PG_HOST") if production else "localhost"),
+            port=int(port or "5432"),
+            dbname=dbname or "neondb",
             user=user or "postgres",
             password=password or "postgres",
-            sslmode=settings.get("PG_SSLMODE", "require" if production else "disable"),
+            sslmode=sslmode or ("require" if production or database_url else "disable"),
             table=settings.get("PG_TABLE", "rag_vectors") or "rag_vectors",
         )
 
@@ -81,7 +106,7 @@ class PgVectorStore(VectorStore):
             password=self.password,
             sslmode=self.sslmode,
             autocommit=True,
-            connect_timeout=5,
+            connect_timeout=15,
         )
         return self._conn
 

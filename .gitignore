@@ -22,3 +22,6 @@ env/
 
 .aws-sam/
 .wrangler/
+.neon
+
+node_modules/
